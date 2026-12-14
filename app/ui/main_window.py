@@ -8,8 +8,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, QThread, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QDragEnterEvent, QDropEvent, QFontDatabase, QIcon, QImage, QPixmap
+from PySide6.QtCore import QSize, Qt, QTimer, QThread, QUrl, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QFontDatabase,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -235,7 +247,20 @@ class MainWindow(QMainWindow):
         self._scrub_timer.setInterval(120)
         self._scrub_timer.timeout.connect(self._load_frame_for_current_time)
 
+        self._is_muted: bool = False
+        self.media_player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.video_sink = QVideoSink(self)
+        self.media_player.setAudioOutput(self.audio_output)
+        self.media_player.setVideoSink(self.video_sink)
+        self.video_sink.videoFrameChanged.connect(self._on_video_frame_arrived)
+        self.media_player.positionChanged.connect(self._on_media_position_changed)
+        self.media_player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.media_player.mediaStatusChanged.connect(self._on_media_status_changed)
+
         self._build_ui()
+        self._shortcut_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        self._shortcut_space.activated.connect(self._on_space_shortcut)
         self._load_local_fonts()
         self._populate_fonts(khmer_only=True)
         self._sync_ui_from_state()
@@ -406,13 +431,33 @@ class MainWindow(QMainWindow):
         self.preview_widget.edit_requested.connect(self._focus_caption_editor)
         center_lay.addWidget(self.preview_widget, 1)
 
-        # Timeline Scrub
+        # Timeline Scrub & Playback Transport
         scrub_row = QHBoxLayout()
+        scrub_row.setSpacing(6)
+        self.btn_play_pause = QPushButton("▶")
+        self.btn_play_pause.setObjectName("InfoBtn")
+        self.btn_play_pause.setMinimumWidth(92)
+        self.btn_play_pause.clicked.connect(self._toggle_play_pause)
+
+        self.btn_stop_prev = QPushButton("⏹")
+        self.btn_stop_prev.setObjectName("PresetBtn")
+        self.btn_stop_prev.setFixedWidth(36)
+        self.btn_stop_prev.clicked.connect(self._stop_preview_playback)
+
+        self.btn_mute_prev = QPushButton("🔊")
+        self.btn_mute_prev.setObjectName("PresetBtn")
+        self.btn_mute_prev.setFixedWidth(38)
+        self.btn_mute_prev.clicked.connect(self._toggle_preview_mute)
+
         self.lbl_time_cur = QLabel("00:00.0")
         self.slider_time = QSlider(Qt.Orientation.Horizontal)
         self.slider_time.setRange(0, 1000)
         self.slider_time.valueChanged.connect(self._on_scrub_changed)
         self.lbl_time_max = QLabel("00:00.0")
+
+        scrub_row.addWidget(self.btn_play_pause)
+        scrub_row.addWidget(self.btn_stop_prev)
+        scrub_row.addWidget(self.btn_mute_prev)
         scrub_row.addWidget(self.lbl_time_cur)
         scrub_row.addWidget(self.slider_time, 1)
         scrub_row.addWidget(self.lbl_time_max)
@@ -1196,6 +1241,7 @@ class MainWindow(QMainWindow):
             self.style.font_family = ordered[0]
             self.cmb_font.setCurrentIndex(0)
         self._updating_ui = False
+        self._sync_player_audio_speed()
         self._refresh_preview()
 
     def _on_encoders_detected(self, encoders: list[str]) -> None:
@@ -1232,6 +1278,8 @@ class MainWindow(QMainWindow):
         self.tbl_queue.setHorizontalHeaderLabels(["#", "Video", "Status"])
 
         self.lbl_preview_header.setText(tr(L, "preview_header"))
+        self._update_play_button_label()
+        self.btn_stop_prev.setText(tr(L, "btn_stop_prev"))
         self.tabs.setTabText(0, tr(L, "tab_caption"))
         self.tabs.setTabText(1, tr(L, "tab_video"))
         self.tabs.setTabText(2, tr(L, "tab_export"))
@@ -1416,6 +1464,8 @@ class MainWindow(QMainWindow):
     def _remove_selected_video(self) -> None:
         row = self.tbl_queue.currentRow()
         if 0 <= row < len(self.videos):
+            self.media_player.stop()
+            self.media_player.setSource(QUrl())
             self.videos.pop(row)
             self._selected_video_row = min(row, len(self.videos) - 1)
             self._refresh_queue_table()
@@ -1425,6 +1475,8 @@ class MainWindow(QMainWindow):
                 self.preview_widget.set_video_frame(None, 1080, 1920)
 
     def _clear_all_videos(self) -> None:
+        self.media_player.stop()
+        self.media_player.setSource(QUrl())
         self.videos.clear()
         self._selected_video_row = -1
         self._refresh_queue_table()
@@ -1529,10 +1581,96 @@ class MainWindow(QMainWindow):
             self._selected_segment_idx = 0
             self._refresh_segments_list()
 
+        self.media_player.stop()
+        if Path(item.path).is_file():
+            self.media_player.setSource(QUrl.fromLocalFile(item.path))
+            self._sync_player_audio_speed()
+        else:
+            self.media_player.setSource(QUrl())
+
         self._load_frame_for_current_time()
         self._refresh_preview()
 
-    # ------------------------------------------------------------------ Frame Loading & Scrubbing
+    # ------------------------------------------------------------------ Playback, Frame Loading & Scrubbing
+    def _sync_player_audio_speed(self) -> None:
+        self.media_player.setPlaybackRate(max(0.5, min(2.0, self.edit.speed)))
+        vol = 0.0 if self._is_muted else max(0.0, min(1.0, self.edit.volume_pct / 100.0))
+        self.audio_output.setVolume(vol)
+
+    def _update_play_button_label(self) -> None:
+        playing = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self.btn_play_pause.setText(tr(self.lang, "btn_pause" if playing else "btn_play"))
+
+    def _on_space_shortcut(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QPlainTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox)):
+            return
+        self._toggle_play_pause()
+
+    def _toggle_play_pause(self) -> None:
+        if not (0 <= self._selected_video_row < len(self.videos)):
+            return
+        if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.media_player.pause()
+            return
+        item = self.videos[self._selected_video_row]
+        if self.media_player.source().toLocalFile() != item.path and Path(item.path).is_file():
+            self.media_player.setSource(QUrl.fromLocalFile(item.path))
+        self._sync_player_audio_speed()
+        dur_ms = self.media_player.duration() or int(item.duration * 1000)
+        cur_ms = int(self._current_scrub_seconds() * 1000)
+        if dur_ms > 0 and cur_ms >= dur_ms - 120:
+            cur_ms = 0
+        self.media_player.setPosition(max(0, cur_ms))
+        self.media_player.play()
+
+    def _stop_preview_playback(self) -> None:
+        self.media_player.stop()
+        self._updating_ui = True
+        self.slider_time.setValue(0)
+        self.lbl_time_cur.setText("00:00.0")
+        self._updating_ui = False
+        self._load_frame_for_current_time()
+        self._refresh_preview()
+
+    def _toggle_preview_mute(self) -> None:
+        self._is_muted = not self._is_muted
+        self.btn_mute_prev.setText("🔇" if self._is_muted else "🔊")
+        self._sync_player_audio_speed()
+
+    def _on_playback_state_changed(self, _state: QMediaPlayer.PlaybackState) -> None:
+        self._update_play_button_label()
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._update_play_button_label()
+
+    def _on_video_frame_arrived(self, frame: QVideoFrame) -> None:
+        if not frame.isValid():
+            return
+        if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            return
+        if not (0 <= self._selected_video_row < len(self.videos)):
+            return
+        img = frame.toImage()
+        if not img.isNull():
+            item = self.videos[self._selected_video_row]
+            self.preview_widget.set_video_frame(img, item.width, item.height)
+
+    def _on_media_position_changed(self, pos_ms: int) -> None:
+        if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            return
+        if not (0 <= self._selected_video_row < len(self.videos)):
+            return
+        dur_ms = self.media_player.duration() or int(self.videos[self._selected_video_row].duration * 1000)
+        t_sec = pos_ms / 1000.0
+        self._updating_ui = True
+        if dur_ms > 0:
+            self.slider_time.setValue(min(1000, max(0, int((pos_ms / dur_ms) * 1000))))
+        self.lbl_time_cur.setText(format_time_mmss(t_sec))
+        self._updating_ui = False
+        self._refresh_preview()
+
     def _current_scrub_seconds(self) -> float:
         if not (0 <= self._selected_video_row < len(self.videos)):
             return 0.0
@@ -1544,7 +1682,10 @@ class MainWindow(QMainWindow):
         self.lbl_time_cur.setText(format_time_mmss(t))
         self._refresh_preview()
         if not self._updating_ui:
-            self._scrub_timer.start()
+            if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self.media_player.setPosition(int(t * 1000))
+            else:
+                self._scrub_timer.start()
 
     def _load_frame_for_current_time(self) -> None:
         if not (0 <= self._selected_video_row < len(self.videos)):
@@ -1626,6 +1767,7 @@ class MainWindow(QMainWindow):
         self.spin_seg_end.setValue(seg.end_sec)
         self.txt_caption.setPlainText(seg.text)
         self._updating_ui = False
+        self._sync_player_audio_speed()
         self._refresh_preview()
 
     def _on_segment_edited(self) -> None:
@@ -1928,6 +2070,7 @@ class MainWindow(QMainWindow):
         if idx_ea >= 0:
             self.cmb_exp_aspect.setCurrentIndex(idx_ea)
         self._updating_ui = False
+        self._sync_player_audio_speed()
         self._refresh_preview()
 
     def _on_export_changed(self) -> None:
@@ -1950,6 +2093,7 @@ class MainWindow(QMainWindow):
         if idx_vr >= 0:
             self.cmb_vid_resolution.setCurrentIndex(idx_vr)
         self._updating_ui = False
+        self._sync_player_audio_speed()
         self._refresh_preview()
 
     def _on_preview_dragged(self, x_pct: float, y_pct: float) -> None:
@@ -1959,6 +2103,7 @@ class MainWindow(QMainWindow):
         self.spin_x_pct.setValue(x_pct)
         self.spin_y_pct.setValue(y_pct)
         self._updating_ui = False
+        self._sync_player_audio_speed()
         self._refresh_preview()
 
     def _quick_snap_pos(self, xp: float | None, yp: float | None) -> None:
@@ -2079,6 +2224,10 @@ class MainWindow(QMainWindow):
         if self._worker is not None and self._worker.isRunning():
             return
 
+        # Release media player lock before FFmpeg batch export
+        self.media_player.stop()
+        self.media_player.setSource(QUrl())
+
         if mode == "current":
             row = self._selected_video_row if 0 <= self._selected_video_row < len(self.videos) else 0
             target_indices = [row]
@@ -2196,6 +2345,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "ONC Caption Studio", f"{summary}\n\n{first_err[:500]}")
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.media_player.stop()
+        self.media_player.setSource(QUrl())
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self._worker.wait(4000)

@@ -28,7 +28,6 @@ a = Analysis(
         'PySide6.Qt3DRender',
         'PySide6.QtCharts',
         'PySide6.QtDataVisualization',
-        'PySide6.QtMultimedia',
         'PySide6.QtMultimediaWidgets',
         'PySide6.QtQuick',
         'PySide6.QtQml',

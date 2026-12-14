@@ -99,6 +99,7 @@ class VideoPreviewWidget(QWidget):
         self._cached_cap_img: QImage | None = None
         self._cached_cap_box: QRectF = QRectF()
         self._cached_canvas_size: tuple[int, int] = (1080, 1920)
+        self._cached_cap_key: tuple | None = None
         self._dirty_caption: bool = True
 
         self._cached_graded_frame: QImage | None = None
@@ -114,11 +115,17 @@ class VideoPreviewWidget(QWidget):
         self._snap_y: bool = False
 
     def set_video_frame(self, img: QImage | None, src_w: int, src_h: int) -> None:
+        if img is not None and not img.isNull() and max(img.width(), img.height()) > 840:
+            img = img.scaled(
+                840,
+                840,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
         self._frame_image = img
         self._src_w = max(2, src_w)
         self._src_h = max(2, src_h)
         self._cached_grade_key = None
-        self._dirty_caption = True
         self.update()
 
     def set_state(
@@ -128,6 +135,8 @@ class VideoPreviewWidget(QWidget):
         edit: VideoEditSettings,
         export: ExportSettings | None = None,
     ) -> None:
+        from dataclasses import asdict
+
         self._caption_text = caption_text
         self._style = style
         self._edit = edit
@@ -139,7 +148,11 @@ class VideoPreviewWidget(QWidget):
                 self._watermark_img = QImage(edit.watermark_path)
             else:
                 self._watermark_img = None
-        self._dirty_caption = True
+
+        cap_key = (caption_text, tuple(asdict(style).items()))
+        if cap_key != self._cached_cap_key:
+            self._cached_cap_key = cap_key
+            self._dirty_caption = True
         self.update()
 
     def _ensure_caption_cache(self, out_w: int, out_h: int) -> None:
