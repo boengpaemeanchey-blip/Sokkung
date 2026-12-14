@@ -1,0 +1,242 @@
+"""End-to-end verification test for ONC Caption Studio."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
+
+from app.batch_worker import BatchExportWorker
+from app.caption_renderer import render_caption_image
+from app.ffmpeg_utils import detect_available_encoders, probe_video
+from app.models import CaptionSegment, CaptionStyle, ExportSettings, VideoEditSettings, VideoItem
+from app.ui.main_window import MainWindow
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+
+    # 1. Verify MainWindow initializes cleanly with AKbalthom Freedom Plus default
+    print("Step 1: Initializing MainWindow...", flush=True)
+    win = MainWindow()
+    font_count = win.cmb_font.count()
+    assert font_count > 0, "Expected system fonts to populate"
+    assert win.cmb_font.currentText() == "AKbalthom Freedom Plus", f"Got {win.cmb_font.currentText()}"
+    win._enc_thread.wait(5000)
+    win.close()
+
+    # 2. Verify Khmer caption rendering produces crisp non-empty image
+    print("Step 2: Testing Khmer caption rendering...", flush=True)
+    style = CaptionStyle(font_family="AKbalthom Freedom Plus", bold=False, bg_enabled=True, outline_enabled=True)
+    rendered = render_caption_image("សួស្តីបងប្អូនទាំងអស់គ្នា!\nសាកល្បងកាត់តវីដេអូ 2026", style, 1080, 1920)
+    assert not rendered.image.isNull()
+    assert rendered.box_rect.width() > 100 and rendered.box_rect.height() > 50
+
+    # 3. Verify encoder detection
+    print("Step 3: Detecting encoders...", flush=True)
+    encoders = detect_available_encoders()
+    assert "libx264" in encoders, f"Expected libx264 in {encoders}"
+
+    # 4. Generate 2 synthetic test videos and run BatchExportWorker end-to-end
+    print("Step 4: Generating synthetic videos & running BatchExportWorker...", flush=True)
+    with tempfile.TemporaryDirectory(prefix="onc_test_") as tmp:
+        tmp_dir = Path(tmp)
+        v1 = tmp_dir / "clip_portrait.mp4"
+        v2 = tmp_dir / "clip_landscape.mp4"
+        out_dir = tmp_dir / "exported"
+
+        for path, size, dur in [(v1, "720x1280", "3.0"), (v2, "1280x720", "3.0")]:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-f", "lavfi", "-i", f"testsrc2=s={size}:r=30:d={dur}",
+                    "-f", "lavfi", "-i", f"sine=f=440:d={dur}",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    str(path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+        m1 = probe_video(v1)
+        m2 = probe_video(v2)
+        assert (m1["width"], m1["height"]) == (720, 1280)
+        assert (m2["width"], m2["height"]) == (1280, 720)
+
+        item1 = VideoItem(
+            path=str(v1),
+            width=m1["width"],
+            height=m1["height"],
+            duration=m1["duration"],
+            fps=m1["fps"],
+            has_audio=m1["has_audio"],
+            custom_segments=[
+                CaptionSegment("ឃ្លាទី ១: សួស្តី!", start_sec=0.0, end_sec=1.5),
+                CaptionSegment("ឃ្លាទី ២: អរគុណច្រើន!", start_sec=1.5, end_sec=3.0),
+            ],
+        )
+        item2 = VideoItem(
+            path=str(v2),
+            width=m2["width"],
+            height=m2["height"],
+            duration=m2["duration"],
+            fps=m2["fps"],
+            has_audio=m2["has_audio"],
+            custom_segments=[
+                CaptionSegment("វីដេអូទី ២ — លទ្ធផល Batch", start_sec=0.0, end_sec=0.0),
+            ],
+        )
+
+        edit = VideoEditSettings(
+            aspect_ratio="9:16",
+            fit_mode="blur_pad",
+            trim_start_sec=0.5,
+            crop_top_pct=10.0,
+            crop_bottom_pct=10.0,
+            brightness=0.04,
+            contrast=1.15,
+            saturation=1.25,
+            warmth=15,
+        )
+        export = ExportSettings(output_dir=str(out_dir), encoder="libx264", quality="fast")
+
+        results: list[tuple[int, bool, str]] = []
+        done_flag = {"done": False, "ok": 0, "err": 0}
+
+        worker = BatchExportWorker(
+            items=[(0, item1), (1, item2)],
+            caption_mode="per_video",
+            shared_segments=[],
+            style=style,
+            edit=edit,
+            export=export,
+        )
+        worker.item_finished.connect(lambda r, ok, msg: results.append((r, ok, msg)))
+        worker.batch_finished.connect(
+            lambda ok, err, canc: done_flag.update({"done": True, "ok": ok, "err": err})
+        )
+        worker.start()
+
+        while not done_flag["done"]:
+            QCoreApplication.processEvents()
+            worker.wait(50)
+
+        assert done_flag["ok"] == 2 and done_flag["err"] == 0, f"Batch failed: {results}"
+
+        for _r, ok, out_path in results:
+            assert ok and Path(out_path).is_file()
+            out_meta = probe_video(out_path)
+            assert (out_meta["width"], out_meta["height"]) == (1080, 1920)
+            assert out_meta["has_audio"] is True
+            assert 2.0 <= out_meta["duration"] <= 2.7
+
+        # 5. Test original aspect + crop + color grading outputs exact cropped resolution
+        print("Step 5: Testing original-aspect custom crop + color grading...", flush=True)
+        crop_out_dir = tmp_dir / "cropped_out"
+        crop_edit = VideoEditSettings(
+            aspect_ratio="original",
+            crop_left_pct=10.0,
+            crop_right_pct=10.0,
+            crop_top_pct=15.0,
+            crop_bottom_pct=15.0,
+            contrast=1.2,
+            saturation=0.0,
+        )
+        crop_export = ExportSettings(output_dir=str(crop_out_dir), encoder="libx264", quality="fast")
+        crop_results: list[tuple[int, bool, str]] = []
+        crop_done = {"done": False, "ok": 0, "err": 0}
+        w2 = BatchExportWorker(
+            items=[(0, item2)],
+            caption_mode="per_video",
+            shared_segments=[],
+            style=style,
+            edit=crop_edit,
+            export=crop_export,
+        )
+        w2.item_finished.connect(lambda r, ok, msg: crop_results.append((r, ok, msg)))
+        w2.batch_finished.connect(lambda ok, err, _c: crop_done.update({"done": True, "ok": ok, "err": err}))
+        w2.start()
+        while not crop_done["done"]:
+            QCoreApplication.processEvents()
+            w2.wait(50)
+        assert crop_done["ok"] == 1 and crop_done["err"] == 0, f"Crop batch failed: {crop_results}"
+        c_meta = probe_video(crop_results[0][2])
+        # 1280 * 0.8 = 1024, 720 * 0.7 = 504
+        assert (c_meta["width"], c_meta["height"]) == (1024, 504), f"Got {c_meta}"
+
+        # 6. Test Export resolution presets (720p + custom WxH)
+        print("Step 6: Testing export resolution presets (720p + custom)...", flush=True)
+        res720_dir = tmp_dir / "res720"
+        e720 = VideoEditSettings(aspect_ratio="9:16", fit_mode="crop_fill")
+        x720 = ExportSettings(output_dir=str(res720_dir), resolution_preset="720p", encoder="libx264", quality="fast")
+        r720_res: list[tuple[int, bool, str]] = []
+        d720 = {"done": False, "ok": 0, "err": 0}
+        w3 = BatchExportWorker(
+            items=[(0, item2)],
+            caption_mode="per_video",
+            shared_segments=[],
+            style=style,
+            edit=e720,
+            export=x720,
+        )
+        w3.item_finished.connect(lambda r, ok, msg: r720_res.append((r, ok, msg)))
+        w3.batch_finished.connect(lambda ok, err, _c: d720.update({"done": True, "ok": ok, "err": err}))
+        w3.start()
+        while not d720["done"]:
+            QCoreApplication.processEvents()
+            w3.wait(50)
+        assert d720["ok"] == 1 and d720["err"] == 0, f"720p failed: {r720_res}"
+        m720 = probe_video(r720_res[0][2])
+        assert (m720["width"], m720["height"]) == (720, 1280), f"Got {m720}"
+
+        cust_dir = tmp_dir / "cust640"
+        ecust = VideoEditSettings(aspect_ratio="original", fit_mode="solid_pad")
+        xcust = ExportSettings(
+            output_dir=str(cust_dir),
+            resolution_preset="custom",
+            custom_width=640,
+            custom_height=640,
+            encoder="libx264",
+            quality="fast",
+        )
+        rcust_res: list[tuple[int, bool, str]] = []
+        dcust = {"done": False, "ok": 0, "err": 0}
+        w4 = BatchExportWorker(
+            items=[(0, item2)],
+            caption_mode="per_video",
+            shared_segments=[],
+            style=style,
+            edit=ecust,
+            export=xcust,
+        )
+        w4.item_finished.connect(lambda r, ok, msg: rcust_res.append((r, ok, msg)))
+        w4.batch_finished.connect(lambda ok, err, _c: dcust.update({"done": True, "ok": ok, "err": err}))
+        w4.start()
+        while not dcust["done"]:
+            QCoreApplication.processEvents()
+            w4.wait(50)
+        assert dcust["ok"] == 1 and dcust["err"] == 0, f"Custom failed: {rcust_res}"
+        mcust = probe_video(rcust_res[0][2])
+        assert (mcust["width"], mcust["height"]) == (640, 640), f"Got {mcust}"
+
+        print("ALL TESTS PASSED:", {
+            "encoders": encoders,
+            "fonts_loaded": font_count,
+            "exported_count": done_flag["ok"],
+            "cropped_dims": (c_meta["width"], c_meta["height"]),
+            "res720_dims": (m720["width"], m720["height"]),
+            "custom_dims": (mcust["width"], mcust["height"]),
+        })
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
