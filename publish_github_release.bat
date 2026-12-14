@@ -1,6 +1,16 @@
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
-for /f "delims=" %%v in ('".venv\Scripts\python.exe" -c "from app import __version__; print(__version__)"') do set VER=%%v
+
+".venv\Scripts\python.exe" -c "from app import __version__; print(__version__)" > "%TEMP%\onc_ver.txt"
+set /p VER=<"%TEMP%\onc_ver.txt"
+del "%TEMP%\onc_ver.txt" >nul 2>&1
+
+if "%VER%"=="" (
+    echo [ERROR] Could not read app version.
+    pause
+    exit /b 1
+)
 
 set "GH=gh"
 where gh >nul 2>&1
@@ -34,7 +44,7 @@ if not exist "dist\ONC_Caption_Studio_Setup.exe" (
 )
 
 echo Creating GitHub Release v%VER% and uploading ONC_Caption_Studio_Setup.exe...
-"%GH%" release create "v%VER%" "dist\ONC_Caption_Studio_Setup.exe" --repo "boengpaemeanchey-blip/Sokkung" --title "ONC Caption Studio v%VER%" --notes "ONC Caption Studio ជំនាន់ទី%VER% by Sokkong-សុខគង់"
+"%GH%" release create "v%VER%" "dist\ONC_Caption_Studio_Setup.exe" --repo "boengpaemeanchey-blip/Sokkung" --title "ONC Caption Studio v%VER%" --notes "ONC Caption Studio v%VER% by Sokkong - Play/Pause video preview, Batch Khmer Caption, Crop, Color Grading, and 720p-4K Export."
 if errorlevel 1 (
     echo Release v%VER% already exists, updating Setup.exe asset...
     "%GH%" release upload "v%VER%" "dist\ONC_Caption_Studio_Setup.exe" --repo "boengpaemeanchey-blip/Sokkung" --clobber

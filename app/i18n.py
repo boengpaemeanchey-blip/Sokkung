@@ -4,7 +4,7 @@ from __future__ import annotations
 
 STRINGS: dict[str, dict[str, str]] = {
     "km": {
-        "app_title": "ONC Caption Studio — ជំនាន់ទី1.0.1 by Sokkong-សុខគង់",
+        "app_title": "ONC Caption Studio — ជំនាន់ទី1.0.2 by Sokkong-សុខគង់",
         "btn_settings": "ការកំណត់ / Update",
         "btn_about": "អំពីកម្មវិធី",
         "btn_add_videos": "+ បន្ថែមវីដេអូ",
@@ -99,7 +99,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_cancelled": "បានបញ្ឈប់",
     },
     "en": {
-        "app_title": "ONC Caption Studio — v1.0.1 by Sokkong-សុខគង់",
+        "app_title": "ONC Caption Studio — v1.0.2 by Sokkong-សុខគង់",
         "btn_settings": "Settings / Update",
         "btn_about": "About",
         "btn_add_videos": "+ Add Videos",

@@ -15,7 +15,7 @@ from PySide6.QtCore import QThread, Signal
 
 
 # Built-in official release endpoint (no manual URL or file needed from users)
-DEFAULT_UPDATE_URL = "https://api.github.com/repos/boengpaemeanchey-blip/Sokkung/releases/latest"
+DEFAULT_UPDATE_URL = "https://api.github.com/repos/boengpaemeanchey-blip/Sokkung/releases"
 
 
 @dataclass
@@ -60,7 +60,36 @@ def fetch_update_info(endpoint_url: str = DEFAULT_UPDATE_URL, timeout: int = 10)
     except urllib.error.URLError as exc:
         raise ConnectionError("NO_INTERNET") from exc
 
-    # GitHub Releases API format
+    # GitHub Releases list format (/repos/<owner>/<repo>/releases)
+    if isinstance(data, list):
+        best_info: UpdateInfo | None = None
+        for rel in data:
+            if rel.get("draft") or rel.get("prerelease"):
+                continue
+            tag = str(rel.get("tag_name", "") or "")
+            ver_tuple = parse_version_tuple(tag)
+            if ver_tuple == (0,):
+                continue
+            exe_asset = next(
+                (
+                    a
+                    for a in rel.get("assets", [])
+                    if str(a.get("name", "")).lower().endswith(".exe")
+                ),
+                None,
+            )
+            if not exe_asset:
+                continue
+            cand = UpdateInfo(
+                version=tag.lstrip("vV"),
+                download_url=str(exe_asset.get("browser_download_url", "")),
+                notes=str(rel.get("body", "") or ""),
+            )
+            if best_info is None or is_newer_version(cand.version, best_info.version):
+                best_info = cand
+        return best_info
+
+    # GitHub Releases single object format (/releases/latest)
     if "tag_name" in data and "assets" in data:
         version = str(data.get("tag_name", "0.0.0")).lstrip("vV")
         notes = str(data.get("body", "") or "")
