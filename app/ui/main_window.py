@@ -81,7 +81,9 @@ from app.settings_manager import AppSettings, load_app_settings, save_app_settin
 from app.ui.preview_widget import VideoPreviewWidget
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.theme import DARK_STYLESHEET
+from app.ui.voice_tab import VoiceCloneTab
 from app.updater import UpdateCheckWorker, UpdateInfo
+from app.voice_cloner import VoiceCloneWorker, VoiceJobItem
 
 
 class SectionCard(QFrame):
@@ -237,6 +239,7 @@ class MainWindow(QMainWindow):
         self._frame_req_counter: int = 0
         self._frame_thread: FrameLoaderThread | None = None
         self._worker: BatchExportWorker | None = None
+        self._batch_voice_worker: VoiceCloneWorker | None = None
         self._batch_total_count: int = 0
         self._batch_done_count: int = 0
         self._startup_update_worker: UpdateCheckWorker | None = None
@@ -485,8 +488,13 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setMinimumWidth(500)
         self.caption_scroll = self._build_caption_tab()
+        self.voice_tab = VoiceCloneTab(self)
+        self.voice_tab.request_caption_text.connect(self._send_caption_to_voice_tab)
+        self.voice_tab.voiceover_selected.connect(self._on_voiceover_selected)
+        self.voice_tab.request_batch_clone.connect(self._start_batch_voice_clone)
         self.tabs.addTab(self.caption_scroll, "Caption")
         self.tabs.addTab(self._build_video_tab(), "Video")
+        self.tabs.addTab(self.voice_tab, "Voice")
         self.tabs.addTab(self._build_export_tab(), "Export")
         splitter.addWidget(self.tabs)
 
@@ -1026,6 +1034,27 @@ class MainWindow(QMainWindow):
         self.spin_bgm_vol.valueChanged.connect(self._on_edit_changed)
         self.lbl_bgm_vol = QLabel()
         form3.addRow(self.lbl_bgm_vol, self.spin_bgm_vol)
+
+        vo_row = QHBoxLayout()
+        self.txt_vo_path = QLineEdit()
+        self.txt_vo_path.setReadOnly(True)
+        self.txt_vo_path.setPlaceholderText("(Voiceover from Voice Clone or .wav/.mp3)")
+        btn_vo_browse = QPushButton("...")
+        btn_vo_browse.setFixedWidth(36)
+        btn_vo_clear = QPushButton("X")
+        btn_vo_clear.setFixedWidth(32)
+        btn_vo_browse.clicked.connect(self._browse_voiceover)
+        btn_vo_clear.clicked.connect(lambda: (self.txt_vo_path.clear(), self._on_edit_changed()))
+        vo_row.addWidget(self.txt_vo_path, 1)
+        vo_row.addWidget(btn_vo_browse)
+        vo_row.addWidget(btn_vo_clear)
+        form3.addRow("សំឡេងនិយាយ (Voiceover):", vo_row)
+
+        self.spin_vo_vol = QSpinBox()
+        self.spin_vo_vol.setRange(0, 200)
+        self.spin_vo_vol.setSuffix("%")
+        self.spin_vo_vol.valueChanged.connect(self._on_edit_changed)
+        form3.addRow("សំឡេង Voiceover:", self.spin_vo_vol)
         lay.addWidget(grp_media)
 
         lay.addStretch()
@@ -1282,7 +1311,9 @@ class MainWindow(QMainWindow):
         self.btn_stop_prev.setText(tr(L, "btn_stop_prev"))
         self.tabs.setTabText(0, tr(L, "tab_caption"))
         self.tabs.setTabText(1, tr(L, "tab_video"))
-        self.tabs.setTabText(2, tr(L, "tab_export"))
+        self.tabs.setTabText(2, tr(L, "tab_voice"))
+        self.tabs.setTabText(3, tr(L, "tab_export"))
+        self.voice_tab.set_language(L)
 
         self.lbl_cap_mode.setText(tr(L, "caption_mode_label"))
         self.radio_shared.setText(tr(L, "mode_shared"))
@@ -1931,6 +1962,8 @@ class MainWindow(QMainWindow):
         self.spin_wm_op.setValue(self.edit.watermark_opacity)
         self.txt_bgm_path.setText(self.edit.bgm_path)
         self.spin_bgm_vol.setValue(self.edit.bgm_volume_pct)
+        self.txt_vo_path.setText(self.edit.voiceover_path)
+        self.spin_vo_vol.setValue(self.edit.voiceover_volume_pct)
 
         # Export
         self.txt_out_dir.setText(self.export.output_dir)
@@ -2063,6 +2096,8 @@ class MainWindow(QMainWindow):
         self.edit.watermark_opacity = self.spin_wm_op.value()
         self.edit.bgm_path = self.txt_bgm_path.text().strip()
         self.edit.bgm_volume_pct = self.spin_bgm_vol.value()
+        self.edit.voiceover_path = self.txt_vo_path.text().strip()
+        self.edit.voiceover_volume_pct = self.spin_vo_vol.value()
 
         # Keep Export aspect combo synced without recursion
         self._updating_ui = True
@@ -2159,6 +2194,93 @@ class MainWindow(QMainWindow):
         if p:
             self.txt_bgm_path.setText(p)
             self._on_edit_changed()
+
+    def _browse_voiceover(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "Select Voiceover Audio", "", "Audio (*.wav *.mp3 *.aac *.m4a *.ogg)")
+        if p:
+            self.txt_vo_path.setText(p)
+            self._on_edit_changed()
+
+    def _send_caption_to_voice_tab(self) -> None:
+        segs = self._active_segments()
+        txt = "\n".join(s.text.strip() for s in segs if s.text.strip())
+        if txt:
+            self.voice_tab.set_caption_text(txt)
+
+    def _on_voiceover_selected(self, wav_path: str, vol_pct: int) -> None:
+        if not wav_path:
+            return
+        self.edit.voiceover_path = wav_path
+        self.edit.voiceover_volume_pct = vol_pct
+        self._sync_ui_from_state()
+        self.lbl_status.setText(f"បានដាក់សម្លេង Voiceover: {Path(wav_path).name}")
+
+    def _start_batch_voice_clone(self, cfg: dict) -> None:
+        if not self.videos:
+            QMessageBox.information(self, "ONC Caption Studio", "សូមបន្ថែមវីដេអូចូលបញ្ជីជាមុនសិន!")
+            return
+        if self._batch_voice_worker and self._batch_voice_worker.isRunning():
+            return
+
+        import tempfile
+        import uuid
+
+        out_dir = Path(tempfile.gettempdir()) / f"onc_batch_vo_{uuid.uuid4().hex[:6]}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        jobs: list[VoiceJobItem] = []
+        for idx, item in enumerate(self.videos):
+            segs = item.custom_segments if (self.caption_mode == "per_video" or item.use_custom_caption) else self.shared_segments
+            txt = " ".join(s.text.strip() for s in segs if s.text.strip())
+            if not txt:
+                continue
+            jobs.append(
+                VoiceJobItem(
+                    text=txt,
+                    output_wav=str(out_dir / f"vo_{idx}.wav"),
+                    reference_wav_path=cfg["reference_wav_path"],
+                    prompt_wav_path=cfg["prompt_wav_path"],
+                    prompt_text=cfg["prompt_text"],
+                    cfg_value=cfg["cfg_value"],
+                    inference_timesteps=cfg["inference_timesteps"],
+                    tag=str(idx),
+                )
+            )
+        if not jobs:
+            QMessageBox.information(self, "VoxCPM2", "មិនមានអត្ថបទ Caption សម្រាប់ Clone ទេ!")
+            return
+
+        self.edit.voiceover_volume_pct = cfg.get("vo_volume_pct", 120)
+        self.voice_tab.btn_batch_clone.setEnabled(False)
+        self.voice_tab.btn_generate.setEnabled(False)
+        self.lbl_status.setText(f"កំពុង Clone សម្លេងខ្មែរសម្រាប់ {len(jobs)} វីដេអូ...")
+
+        self._batch_voice_worker = VoiceCloneWorker(jobs, parent=self)
+        self._batch_voice_worker.status_update.connect(self.voice_tab.lbl_gen_status.setText)
+        self._batch_voice_worker.finished_clone.connect(self._on_batch_voice_clone_done)
+        self._batch_voice_worker.start()
+
+    def _on_batch_voice_clone_done(self, ok: bool, payload: object) -> None:
+        self.voice_tab.btn_batch_clone.setEnabled(True)
+        self.voice_tab.btn_generate.setEnabled(True)
+        if not ok:
+            QMessageBox.warning(self, "Batch Voice Clone Error", str(payload))
+            return
+        results = payload if isinstance(payload, list) else []
+        assigned = 0
+        for res in results:
+            try:
+                ridx = int(res.get("tag", -1))
+                wpath = str(res.get("output_wav", ""))
+                if 0 <= ridx < len(self.videos) and wpath:
+                    self.videos[ridx].custom_voiceover_path = wpath
+                    assigned += 1
+            except Exception:
+                continue
+        self._refresh_queue_table()
+        msg = f"បាន Clone សម្លេងខ្មែរចូល {assigned} វីដេអូរួចរាល់! អាចចុច Export បានភ្លាម។"
+        self.voice_tab.lbl_gen_status.setText(msg)
+        self.lbl_status.setText(msg)
+        QMessageBox.information(self, "VoxCPM2 Batch Clone", msg)
 
     def _browse_out_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Select Output Folder")
@@ -2347,6 +2469,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.media_player.stop()
         self.media_player.setSource(QUrl())
+        self.voice_tab.shutdown()
+        if self._batch_voice_worker is not None and self._batch_voice_worker.isRunning():
+            self._batch_voice_worker.request_cancel()
+            self._batch_voice_worker.wait(2000)
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self._worker.wait(4000)

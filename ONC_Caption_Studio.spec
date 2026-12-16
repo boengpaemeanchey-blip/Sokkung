@@ -13,6 +13,7 @@ a = Analysis(
     datas=[
         ('fonts', 'fonts'),
         ('assets', 'assets'),
+        ('app/voxcpm_runner.py', 'app'),
     ],
     hiddenimports=[],
     hookspath=[],

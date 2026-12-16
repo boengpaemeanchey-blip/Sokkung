@@ -327,6 +327,13 @@ def build_ffmpeg_command(
         bgm_idx = input_idx
         input_idx += 1
 
+    vo_path = item.custom_voiceover_path or edit.voiceover_path
+    vo_idx: int | None = None
+    if vo_path and Path(vo_path).is_file():
+        cmd += ["-i", vo_path]
+        vo_idx = input_idx
+        input_idx += 1
+
     filters: list[str] = []
     v_label = "0:v"
 
@@ -434,38 +441,50 @@ def build_ffmpeg_command(
 
     filters.append(f"[{v_label}]format=yuv420p[v_out]")
 
-    # Audio graph
+    # Audio graph (original video audio + optional voiceover + optional BGM)
     audio_map: list[str] = []
     vol = max(0.0, edit.volume_pct / 100.0)
     use_orig_audio = item.has_audio and vol > 0.0
 
-    if use_orig_audio and bgm_idx is not None:
+    mix_labels: list[str] = []
+    if use_orig_audio:
         a_chain = []
         if abs(speed - 1.0) > 0.01:
             a_chain.append(_atempo_filter_chain(speed))
         if abs(vol - 1.0) > 0.01:
             a_chain.append(f"volume={vol:.2f}")
         a_prep = ",".join(a_chain) if a_chain else "anull"
-        bgm_vol = max(0.0, edit.bgm_volume_pct / 100.0)
         filters.append(f"[0:a]{a_prep}[a_orig]")
-        filters.append(f"[{bgm_idx}:a]volume={bgm_vol:.2f}[a_bgm]")
-        filters.append("[a_orig][a_bgm]amix=inputs=2:duration=first:dropout_transition=2[a_out]")
-        audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k"]
-    elif use_orig_audio:
-        a_chain = []
-        if abs(speed - 1.0) > 0.01:
-            a_chain.append(_atempo_filter_chain(speed))
-        if abs(vol - 1.0) > 0.01:
-            a_chain.append(f"volume={vol:.2f}")
-        if a_chain:
-            filters.append(f"[0:a]{','.join(a_chain)}[a_out]")
-            audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k"]
-        else:
-            audio_map = ["-map", "0:a", "-c:a", "aac", "-b:a", "192k"]
-    elif bgm_idx is not None:
+        mix_labels.append("[a_orig]")
+
+    if vo_idx is not None:
+        vo_vol = max(0.0, edit.voiceover_volume_pct / 100.0)
+        vo_pad = ",apad" if not use_orig_audio else ""
+        filters.append(f"[{vo_idx}:a]volume={vo_vol:.2f}{vo_pad}[a_vo]")
+        mix_labels.append("[a_vo]")
+
+    if bgm_idx is not None:
         bgm_vol = max(0.0, edit.bgm_volume_pct / 100.0)
-        filters.append(f"[{bgm_idx}:a]volume={bgm_vol:.2f}[a_out]")
-        audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+        filters.append(f"[{bgm_idx}:a]volume={bgm_vol:.2f}[a_bgm]")
+        mix_labels.append("[a_bgm]")
+
+    if len(mix_labels) >= 2:
+        dur_mode = "first" if use_orig_audio else "longest"
+        filters.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration={dur_mode}:normalize=0:dropout_transition=2[a_out]"
+        )
+        audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k"]
+        if not use_orig_audio:
+            audio_map.append("-shortest")
+    elif len(mix_labels) == 1:
+        lbl = mix_labels[0]
+        if lbl == "[a_orig]" and abs(speed - 1.0) <= 0.01 and abs(vol - 1.0) <= 0.01:
+            filters.pop()  # remove redundant [0:a]anull[a_orig]
+            audio_map = ["-map", "0:a", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            audio_map = ["-map", lbl, "-c:a", "aac", "-b:a", "192k"]
+            if lbl in ("[a_bgm]", "[a_vo]"):
+                audio_map.append("-shortest")
     else:
         audio_map = ["-an"]
 

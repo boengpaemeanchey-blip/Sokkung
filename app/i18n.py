@@ -4,7 +4,7 @@ from __future__ import annotations
 
 STRINGS: dict[str, dict[str, str]] = {
     "km": {
-        "app_title": "ONC Caption Studio — ជំនាន់ទី1.0.2 by Sokkong-សុខគង់",
+        "app_title": "ONC Caption Studio — ជំនាន់ទី1.0.3 by Sokkong-សុខគង់",
         "btn_settings": "ការកំណត់ / Update",
         "btn_about": "អំពីកម្មវិធី",
         "btn_add_videos": "+ បន្ថែមវីដេអូ",
@@ -26,6 +26,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_stop_prev": "⏹",
         "tab_caption": "អក្សរ និង រចនា",
         "tab_video": "កាត់ត និង ទំហំ",
+        "tab_voice": "Clone សម្លេង",
         "tab_export": "នាំចេញ (Batch)",
         "caption_mode_label": "របៀបប្រើ Caption:",
         "mode_shared": "Caption រួម (ដាក់ដូចគ្នាគ្រប់វីដេអូ)",
@@ -99,7 +100,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_cancelled": "បានបញ្ឈប់",
     },
     "en": {
-        "app_title": "ONC Caption Studio — v1.0.2 by Sokkong-សុខគង់",
+        "app_title": "ONC Caption Studio — v1.0.3 by Sokkong-សុខគង់",
         "btn_settings": "Settings / Update",
         "btn_about": "About",
         "btn_add_videos": "+ Add Videos",
@@ -121,6 +122,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_stop_prev": "⏹",
         "tab_caption": "Caption && Style",
         "tab_video": "Cut && Video",
+        "tab_voice": "Voice Clone",
         "tab_export": "Batch Export",
         "caption_mode_label": "Caption Mode:",
         "mode_shared": "Shared Caption (All Videos)",

@@ -93,6 +93,8 @@ class VideoEditSettings:
     watermark_opacity: int = 85  # 0..100
     bgm_path: str = ""
     bgm_volume_pct: int = 25
+    voiceover_path: str = ""
+    voiceover_volume_pct: int = 120
 
 
 @dataclass
@@ -129,6 +131,7 @@ class VideoItem:
     output_path: str = ""
     use_custom_caption: bool = False
     custom_segments: list[CaptionSegment] = field(default_factory=lambda: [CaptionSegment()])
+    custom_voiceover_path: str = ""
 
     def __post_init__(self) -> None:
         if not self.filename:

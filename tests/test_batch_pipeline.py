@@ -23,12 +23,14 @@ from app.ui.main_window import MainWindow
 def main() -> int:
     app = QApplication(sys.argv)
 
-    # 1. Verify MainWindow initializes cleanly with AKbalthom Freedom Plus default
+    # 1. Verify MainWindow initializes cleanly with AKbalthom Freedom Plus default & 4 tabs
     print("Step 1: Initializing MainWindow...", flush=True)
     win = MainWindow()
     font_count = win.cmb_font.count()
     assert font_count > 0, "Expected system fonts to populate"
     assert win.cmb_font.currentText() == "AKbalthom Freedom Plus", f"Got {win.cmb_font.currentText()}"
+    assert win.tabs.count() == 4, f"Expected 4 tabs, got {win.tabs.count()}"
+    assert hasattr(win, "voice_tab")
     win._enc_thread.wait(5000)
     win.close()
 
@@ -227,6 +229,66 @@ def main() -> int:
         mcust = probe_video(rcust_res[0][2])
         assert (mcust["width"], mcust["height"]) == (640, 640), f"Got {mcust}"
 
+        # 7. Test VoiceProfile storage & Voiceover + BGM audio mixing in BatchExportWorker
+        print("Step 7: Testing VoiceProfile & Voiceover + BGM mixing...", flush=True)
+        from app.voice_profiles import convert_to_clean_wav, delete_voice_profile, list_voice_profiles, save_voice_profile
+
+        vo_raw = tmp_dir / "vo_short.wav"
+        bgm_raw = tmp_dir / "bgm.wav"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=f=660:d=1.5", "-ar", "48000", "-ac", "1", str(vo_raw)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=f=220:d=2.0", "-ar", "44100", "-ac", "2", str(bgm_raw)],
+            check=True,
+            capture_output=True,
+        )
+        prof = save_voice_profile("__test_khmer_profile__", vo_raw, transcript="សួស្ដីបង")
+        try:
+            assert Path(prof.wav_path).is_file()
+            loaded = list_voice_profiles()
+            assert any(p.name == "__test_khmer_profile__" for p in loaded)
+        finally:
+            delete_voice_profile(prof)
+
+        vo_clean = convert_to_clean_wav(vo_raw, tmp_dir / "vo_clean.wav")
+        assert vo_clean.is_file()
+
+        vo_dir = tmp_dir / "vo_mixed"
+        for orig_vol in (100, 0):
+            sub_dir = vo_dir / f"orig_{orig_vol}"
+            evo = VideoEditSettings(
+                aspect_ratio="original",
+                volume_pct=orig_vol,
+                voiceover_path=str(vo_clean),
+                voiceover_volume_pct=120,
+                bgm_path=str(bgm_raw),
+                bgm_volume_pct=25,
+            )
+            xvo = ExportSettings(output_dir=str(sub_dir), encoder="libx264", quality="fast")
+            rvo: list[tuple[int, bool, str]] = []
+            dvo = {"done": False, "ok": 0, "err": 0}
+            w5 = BatchExportWorker(
+                items=[(0, item2)],
+                caption_mode="per_video",
+                shared_segments=[],
+                style=style,
+                edit=evo,
+                export=xvo,
+            )
+            w5.item_finished.connect(lambda r, ok, msg: rvo.append((r, ok, msg)))
+            w5.batch_finished.connect(lambda ok, err, _c: dvo.update({"done": True, "ok": ok, "err": err}))
+            w5.start()
+            while not dvo["done"]:
+                QCoreApplication.processEvents()
+                w5.wait(50)
+            assert dvo["ok"] == 1 and dvo["err"] == 0, f"Voiceover export failed (orig={orig_vol}): {rvo}"
+            mvo = probe_video(rvo[0][2])
+            assert mvo["has_audio"] is True
+            assert 2.7 <= mvo["duration"] <= 3.2, f"Expected ~3.0s duration, got {mvo}"
+
         print("ALL TESTS PASSED:", {
             "encoders": encoders,
             "fonts_loaded": font_count,
@@ -234,6 +296,7 @@ def main() -> int:
             "cropped_dims": (c_meta["width"], c_meta["height"]),
             "res720_dims": (m720["width"], m720["height"]),
             "custom_dims": (mcust["width"], mcust["height"]),
+            "voiceover_mixed": True,
         })
     return 0
 

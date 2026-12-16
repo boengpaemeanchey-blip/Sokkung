@@ -1,0 +1,567 @@
+"""Khmer Voice Cloning tab powered by OpenBMB/VoxCPM2 with Mic recording & profiles."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import uuid
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtMultimedia import (
+    QAudioInput,
+    QAudioOutput,
+    QMediaCaptureSession,
+    QMediaDevices,
+    QMediaFormat,
+    QMediaPlayer,
+    QMediaRecorder,
+)
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.voice_cloner import (
+    VoiceCloneWorker,
+    VoiceJobItem,
+    VoxCpmInstallWorker,
+    is_voxcpm_installed,
+)
+from app.voice_profiles import (
+    VoiceProfile,
+    convert_to_clean_wav,
+    delete_voice_profile,
+    list_voice_profiles,
+    save_voice_profile,
+)
+
+
+class _SectionCard(QFrame):
+    """Colored-stripe section card matching MainWindow style."""
+
+    def __init__(self, title: str, accent_name: str, title_color: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName(accent_name)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 10, 12, 12)
+        outer.setSpacing(8)
+
+        self.title_label = QLabel(title)
+        self.title_label.setStyleSheet(
+            f"color: {title_color}; font-size: 14px; padding: 2px 0px 5px 0px; "
+            f"border-bottom: 1px solid #263046; background: transparent;"
+        )
+        outer.addWidget(self.title_label)
+
+        self.body = QWidget()
+        self.body.setStyleSheet("background: transparent;")
+        outer.addWidget(self.body)
+
+
+class VoiceCloneTab(QWidget):
+    """Tab widget for recording/importing speaker voices and generating Khmer cloned speech."""
+
+    request_caption_text = Signal()
+    request_batch_clone = Signal(dict)  # passes voice config dict to MainWindow
+    voiceover_selected = Signal(str, int)  # wav_path, voiceover_vol_pct
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._lang = "km"
+        self._profiles: list[VoiceProfile] = []
+        self._ref_wav_path: str = ""
+        self._generated_wav_path: str = ""
+        self._is_recording: bool = False
+        self._rec_seconds: int = 0
+
+        self._install_worker: VoxCpmInstallWorker | None = None
+        self._clone_worker: VoiceCloneWorker | None = None
+
+        # Audio playback for reference & generated clips
+        self._player = QMediaPlayer(self)
+        self._audio_out = QAudioOutput(self)
+        self._audio_out.setVolume(1.0)
+        self._player.setAudioOutput(self._audio_out)
+
+        # Microphone capture setup
+        self._capture = QMediaCaptureSession(self)
+        self._mic_input: QAudioInput | None = None
+        self._recorder = QMediaRecorder(self)
+        self._capture.setRecorder(self._recorder)
+        self._recorder.recorderStateChanged.connect(self._on_recorder_state)
+        self._rec_timer = QTimer(self)
+        self._rec_timer.setInterval(1000)
+        self._rec_timer.timeout.connect(self._on_rec_tick)
+
+        self._build_ui()
+        self._refresh_mics()
+        self._refresh_profiles()
+        self.refresh_engine_status()
+
+    def set_language(self, lang: str) -> None:
+        self._lang = lang
+
+    def set_caption_text(self, text: str) -> None:
+        if text.strip():
+            self.txt_tts.setPlainText(text.strip())
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sc.setFrameShape(QFrame.Shape.NoFrame)
+        sc.viewport().setObjectName("ScrollViewport")
+
+        content = QWidget()
+        content.setObjectName("ScrollContent")
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(12)
+
+        # 1. Engine Status Card
+        card_eng = _SectionCard("ស្ថានភាពម៉ាស៊ីន AI (OpenBMB / VoxCPM2)", "SectionBlue", "#38bdf8")
+        elay = QVBoxLayout(card_eng.body)
+        elay.setContentsMargins(0, 0, 0, 0)
+        elay.setSpacing(6)
+
+        self.lbl_engine_status = QLabel("កំពុងពិនិត្យ VoxCPM2...")
+        self.lbl_engine_status.setWordWrap(True)
+        elay.addWidget(self.lbl_engine_status)
+
+        eng_btns = QHBoxLayout()
+        self.btn_install_ai = QPushButton("ដំឡើង VoxCPM2 AI")
+        self.btn_install_ai.setObjectName("InfoBtn")
+        self.btn_install_ai.clicked.connect(self._install_voxcpm)
+        self.btn_recheck_ai = QPushButton("ពិនិត្យម្ដងទៀត")
+        self.btn_recheck_ai.setObjectName("PresetBtn")
+        self.btn_recheck_ai.clicked.connect(self.refresh_engine_status)
+        eng_btns.addWidget(self.btn_install_ai)
+        eng_btns.addWidget(self.btn_recheck_ai)
+        elay.addLayout(eng_btns)
+        lay.addWidget(card_eng)
+
+        # 2. Personal Voice Profile & Mic Recording Card
+        card_ref = _SectionCard("សម្លេងគំរូរបស់បង (Voice Profile & Mic)", "SectionPurple", "#c084fc")
+        rlay = QVBoxLayout(card_ref.body)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.setSpacing(8)
+
+        prof_row = QHBoxLayout()
+        self.cmb_profiles = QComboBox()
+        self.cmb_profiles.currentIndexChanged.connect(self._on_profile_selected)
+        self.btn_del_profile = QPushButton("លុប")
+        self.btn_del_profile.setObjectName("DangerSoftBtn")
+        self.btn_del_profile.setFixedWidth(56)
+        self.btn_del_profile.clicked.connect(self._delete_selected_profile)
+        prof_row.addWidget(self.cmb_profiles, 1)
+        prof_row.addWidget(self.btn_del_profile)
+        rlay.addLayout(prof_row)
+
+        # Mic selector + Record button
+        mic_row = QHBoxLayout()
+        self.cmb_mics = QComboBox()
+        self.btn_record = QPushButton("ថតសម្លេង")
+        self.btn_record.setObjectName("DangerBtn")
+        self.btn_record.clicked.connect(self._toggle_record_mic)
+        self.lbl_rec_time = QLabel("00:00")
+        self.lbl_rec_time.setFixedWidth(44)
+        self.lbl_rec_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mic_row.addWidget(self.cmb_mics, 1)
+        mic_row.addWidget(self.btn_record)
+        mic_row.addWidget(self.lbl_rec_time)
+        rlay.addLayout(mic_row)
+
+        ref_btns = QHBoxLayout()
+        self.btn_pick_ref = QPushButton("រើស File សម្លេង/វីដេអូ")
+        self.btn_pick_ref.setObjectName("PresetBtn")
+        self.btn_pick_ref.clicked.connect(self._browse_ref_audio)
+        self.btn_play_ref = QPushButton("ស្ដាប់សម្លេងគំរូ")
+        self.btn_play_ref.setObjectName("TealSoftBtn")
+        self.btn_play_ref.clicked.connect(lambda: self._play_wav(self._ref_wav_path))
+        self.btn_save_profile = QPushButton("រក្សាទុកសម្លេង")
+        self.btn_save_profile.setObjectName("SuccessBtn")
+        self.btn_save_profile.clicked.connect(self._save_current_profile)
+        ref_btns.addWidget(self.btn_pick_ref)
+        ref_btns.addWidget(self.btn_play_ref)
+        ref_btns.addWidget(self.btn_save_profile)
+        rlay.addLayout(ref_btns)
+
+        self.lbl_ref_file = QLabel("មិនទាន់មានសម្លេងគំរូ (ថត Mic ឬរើស File 5–15 វិនាទី)")
+        self.lbl_ref_file.setObjectName("MutedLabel")
+        self.lbl_ref_file.setWordWrap(True)
+        rlay.addWidget(self.lbl_ref_file)
+
+        self.txt_prompt_text = QLineEdit()
+        self.txt_prompt_text.setPlaceholderText("អត្ថបទដែលបងនិយាយក្នុងសម្លេងគំរូ (ទុកទទេសម្រាប់ Zero-Shot Clone)")
+        rlay.addWidget(self.txt_prompt_text)
+        lay.addWidget(card_ref)
+
+        # 3. Khmer Text-to-Speech Generation Card
+        card_gen = _SectionCard("សរសេរអត្ថបទខ្មែរដើម្បី Clone សម្លេង", "SectionPink", "#f472b6")
+        glay = QVBoxLayout(card_gen.body)
+        glay.setContentsMargins(0, 0, 0, 0)
+        glay.setSpacing(8)
+
+        mode_row = QHBoxLayout()
+        self.radio_clone = QRadioButton("Clone សម្លេងបង")
+        self.radio_design = QRadioButton("បង្កើតសម្លេងថ្មី (Design)")
+        self.radio_clone.setChecked(True)
+        mode_row.addWidget(self.radio_clone)
+        mode_row.addWidget(self.radio_design)
+        glay.addLayout(mode_row)
+
+        txt_hdr = QHBoxLayout()
+        txt_hdr.addWidget(QLabel("អត្ថបទដែលចង់ឱ្យនិយាយ (ខ្មែរ / English):"), 1)
+        self.btn_copy_cap = QPushButton("ទាញពី Caption")
+        self.btn_copy_cap.setObjectName("TealSoftBtn")
+        self.btn_copy_cap.clicked.connect(self.request_caption_text.emit)
+        txt_hdr.addWidget(self.btn_copy_cap)
+        glay.addLayout(txt_hdr)
+
+        self.txt_tts = QPlainTextEdit()
+        self.txt_tts.setMinimumHeight(96)
+        self.txt_tts.setMaximumHeight(140)
+        self.txt_tts.setPlainText("សួស្ដីបងប្អូនទាំងអស់គ្នា នេះជាសម្លេងភាសាខ្មែរដែល Clone ដោយប្រើ VoxCPM 2")
+        glay.addWidget(self.txt_tts)
+
+        opt_form = QFormLayout()
+        opt_form.setContentsMargins(0, 0, 0, 0)
+        self.spin_cfg = QDoubleSpinBox()
+        self.spin_cfg.setRange(1.0, 4.0)
+        self.spin_cfg.setSingleStep(0.2)
+        self.spin_cfg.setValue(2.0)
+        opt_form.addRow("ភាពដូចសម្លេង (CFG):", self.spin_cfg)
+
+        self.spin_steps = QSpinBox()
+        self.spin_steps.setRange(5, 30)
+        self.spin_steps.setValue(10)
+        opt_form.addRow("គុណភាព Steps:", self.spin_steps)
+        glay.addLayout(opt_form)
+
+        gen_btns = QHBoxLayout()
+        self.btn_generate = QPushButton("បង្កើតសម្លេងខ្មែរ")
+        self.btn_generate.setObjectName("PrimaryBtn")
+        self.btn_generate.setMinimumHeight(42)
+        self.btn_generate.clicked.connect(self._generate_single_voice)
+
+        self.btn_batch_clone = QPushButton("Clone គ្រប់វីដេអូក្នុង Batch")
+        self.btn_batch_clone.setObjectName("PurpleBtn")
+        self.btn_batch_clone.setMinimumHeight(42)
+        self.btn_batch_clone.clicked.connect(self._emit_batch_clone)
+        gen_btns.addWidget(self.btn_generate)
+        gen_btns.addWidget(self.btn_batch_clone)
+        glay.addLayout(gen_btns)
+
+        self.lbl_gen_status = QLabel("រួចរាល់")
+        self.lbl_gen_status.setObjectName("MutedLabel")
+        self.lbl_gen_status.setWordWrap(True)
+        glay.addWidget(self.lbl_gen_status)
+        lay.addWidget(card_gen)
+
+        # 4. Output Audio & Attach to Video Card
+        card_out = _SectionCard("សម្លេងលទ្ធផល និងដាក់ចូលវីដេអូ", "SectionGreen", "#34d399")
+        olay = QVBoxLayout(card_out.body)
+        olay.setContentsMargins(0, 0, 0, 0)
+        olay.setSpacing(8)
+
+        play_row = QHBoxLayout()
+        self.btn_play_gen = QPushButton("▶ ស្ដាប់សម្លេង Clone")
+        self.btn_play_gen.setObjectName("InfoBtn")
+        self.btn_play_gen.setEnabled(False)
+        self.btn_play_gen.clicked.connect(lambda: self._play_wav(self._generated_wav_path))
+
+        self.btn_stop_audio = QPushButton("⏹")
+        self.btn_stop_audio.setObjectName("PresetBtn")
+        self.btn_stop_audio.setFixedWidth(38)
+        self.btn_stop_audio.clicked.connect(self._player.stop)
+
+        self.btn_save_wav = QPushButton("រក្សាទុក .WAV")
+        self.btn_save_wav.setObjectName("WarningBtn")
+        self.btn_save_wav.setEnabled(False)
+        self.btn_save_wav.clicked.connect(self._save_generated_wav)
+        play_row.addWidget(self.btn_play_gen, 1)
+        play_row.addWidget(self.btn_stop_audio)
+        play_row.addWidget(self.btn_save_wav)
+        olay.addLayout(play_row)
+
+        vo_form = QFormLayout()
+        vo_form.setContentsMargins(0, 0, 0, 0)
+        self.spin_vo_vol = QSpinBox()
+        self.spin_vo_vol.setRange(20, 200)
+        self.spin_vo_vol.setValue(120)
+        self.spin_vo_vol.setSuffix("%")
+        vo_form.addRow("កម្រិតសំឡេង Voiceover:", self.spin_vo_vol)
+        olay.addLayout(vo_form)
+
+        self.btn_attach_video = QPushButton("ដាក់សម្លេងនេះចូលវីដេអូ (Set as Voiceover)")
+        self.btn_attach_video.setObjectName("SuccessBtn")
+        self.btn_attach_video.setMinimumHeight(40)
+        self.btn_attach_video.setEnabled(False)
+        self.btn_attach_video.clicked.connect(
+            lambda: self.voiceover_selected.emit(self._generated_wav_path, self.spin_vo_vol.value())
+        )
+        olay.addWidget(self.btn_attach_video)
+        lay.addWidget(card_out)
+
+        lay.addStretch()
+        sc.setWidget(content)
+        outer.addWidget(sc)
+
+    # ------------------------------------------------------------------ Engine Status & Install
+    def refresh_engine_status(self) -> None:
+        if is_voxcpm_installed():
+            self.lbl_engine_status.setStyleSheet("color: #34d399;")
+            self.lbl_engine_status.setText("VoxCPM2 AI Engine រួចរាល់ (អាច Clone សម្លេងខ្មែរបាន!)")
+            self.btn_install_ai.setEnabled(False)
+            self.btn_generate.setEnabled(True)
+            self.btn_batch_clone.setEnabled(True)
+        else:
+            self.lbl_engine_status.setStyleSheet("color: #fbbf24;")
+            self.lbl_engine_status.setText("មិនទាន់បានដំឡើង VoxCPM2 AI Engine ទេ — សូមចុច 'ដំឡើង VoxCPM2 AI'")
+            self.btn_install_ai.setEnabled(True)
+            self.btn_generate.setEnabled(False)
+            self.btn_batch_clone.setEnabled(False)
+
+    def _install_voxcpm(self) -> None:
+        if self._install_worker and self._install_worker.isRunning():
+            return
+        self.btn_install_ai.setEnabled(False)
+        self.lbl_engine_status.setStyleSheet("color: #38bdf8;")
+        self.lbl_engine_status.setText("កំពុងដំឡើង PyTorch CUDA និង VoxCPM2...")
+        self._install_worker = VoxCpmInstallWorker(self)
+        self._install_worker.log_line.connect(lambda msg: self.lbl_engine_status.setText(msg[-110:]))
+        self._install_worker.finished_install.connect(self._on_install_done)
+        self._install_worker.start()
+
+    def _on_install_done(self, ok: bool, msg: str) -> None:
+        self.refresh_engine_status()
+        if ok:
+            QMessageBox.information(self, "VoxCPM2 AI", msg)
+        else:
+            QMessageBox.warning(self, "VoxCPM2 Install Error", msg)
+
+    # ------------------------------------------------------------------ Mic Recording & Profiles
+    def _refresh_mics(self) -> None:
+        self.cmb_mics.clear()
+        for dev in QMediaDevices.audioInputs():
+            self.cmb_mics.addItem(dev.description(), dev)
+        if self.cmb_mics.count() == 0:
+            self.cmb_mics.addItem("(No microphone detected)", None)
+
+    def _refresh_profiles(self) -> None:
+        self._profiles = list_voice_profiles()
+        self.cmb_profiles.blockSignals(True)
+        self.cmb_profiles.clear()
+        self.cmb_profiles.addItem("-- រើសសម្លេងដែលបានរក្សាទុក --", None)
+        for p in self._profiles:
+            self.cmb_profiles.addItem(p.name, p)
+        self.cmb_profiles.blockSignals(False)
+
+    def _on_profile_selected(self, idx: int) -> None:
+        prof = self.cmb_profiles.itemData(idx)
+        if isinstance(prof, VoiceProfile):
+            self._ref_wav_path = prof.wav_path
+            self.txt_prompt_text.setText(prof.transcript)
+            self.lbl_ref_file.setText(f"សម្លេងគំរូ: {prof.name} ({Path(prof.wav_path).name})")
+
+    def _delete_selected_profile(self) -> None:
+        prof = self.cmb_profiles.currentData()
+        if isinstance(prof, VoiceProfile):
+            delete_voice_profile(prof)
+            self._refresh_profiles()
+            self._ref_wav_path = ""
+            self.lbl_ref_file.setText("បានលុបសម្លេងគំរូ។")
+
+    def _toggle_record_mic(self) -> None:
+        if self._is_recording:
+            self._recorder.stop()
+            return
+
+        dev = self.cmb_mics.currentData()
+        if dev is None:
+            QMessageBox.warning(self, "Microphone", "រកមិនឃើញ Microphone លើកុំព្យូទ័រទេ។")
+            return
+
+        self._mic_input = QAudioInput(dev, self)
+        self._capture.setAudioInput(self._mic_input)
+
+        fmt = QMediaFormat()
+        fmt.setFileFormat(QMediaFormat.FileFormat.Wave)
+        fmt.setAudioCodec(QMediaFormat.AudioCodec.Wave)
+        self._recorder.setMediaFormat(fmt)
+
+        tmp_rec = Path(tempfile.gettempdir()) / f"onc_mic_{uuid.uuid4().hex[:6]}.wav"
+        self._pending_rec_path = str(tmp_rec)
+        self._recorder.setOutputLocation(QUrl.fromLocalFile(self._pending_rec_path))
+        self._recorder.record()
+
+    def _on_recorder_state(self, state: QMediaRecorder.RecorderState) -> None:
+        if state == QMediaRecorder.RecorderState.RecordingState:
+            self._is_recording = True
+            self._rec_seconds = 0
+            self.lbl_rec_time.setText("00:00")
+            self._rec_timer.start()
+            self.btn_record.setText("⏹ ឈប់ថត")
+        else:
+            if self._is_recording:
+                self._is_recording = False
+                self._rec_timer.stop()
+                self.btn_record.setText("ថតសម្លេង")
+                rec_file = Path(getattr(self, "_pending_rec_path", ""))
+                if rec_file.is_file() and rec_file.stat().st_size > 1000:
+                    clean_wav = rec_file.with_name(f"clean_{rec_file.name}")
+                    try:
+                        convert_to_clean_wav(rec_file, clean_wav)
+                        self._ref_wav_path = str(clean_wav)
+                    except Exception:
+                        self._ref_wav_path = str(rec_file)
+                    self.lbl_ref_file.setText(f"ថតរួចរាល់ ({self._rec_seconds}s): {Path(self._ref_wav_path).name}")
+
+    def _on_rec_tick(self) -> None:
+        self._rec_seconds += 1
+        m, s = divmod(self._rec_seconds, 60)
+        self.lbl_rec_time.setText(f"{m:02d}:{s:02d}")
+
+    def _browse_ref_audio(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Reference Voice / Video",
+            "",
+            "Audio/Video (*.wav *.mp3 *.m4a *.ogg *.mp4 *.mov);;All Files (*)",
+        )
+        if not p:
+            return
+        try:
+            clean_wav = Path(tempfile.gettempdir()) / f"onc_ref_{uuid.uuid4().hex[:6]}.wav"
+            convert_to_clean_wav(p, clean_wav)
+            self._ref_wav_path = str(clean_wav)
+            self.lbl_ref_file.setText(f"សម្លេងគំរូ: {Path(p).name}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Audio Import Error", str(exc))
+
+    def _save_current_profile(self) -> None:
+        if not self._ref_wav_path or not Path(self._ref_wav_path).is_file():
+            QMessageBox.information(self, "Voice Profile", "សូមថតសម្លេង ឬរើស File សម្លេងគំរូជាមុនសិន។")
+            return
+        name, ok = QInputDialog.getText(self, "Save Voice Profile", "ឈ្មោះសម្លេង (ឧ. សម្លេងបង Sokkong):")
+        if not ok or not name.strip():
+            return
+        prof = save_voice_profile(name.strip(), self._ref_wav_path, self.txt_prompt_text.text().strip())
+        self._refresh_profiles()
+        idx = self.cmb_profiles.findText(prof.name)
+        if idx >= 0:
+            self.cmb_profiles.setCurrentIndex(idx)
+
+    def _play_wav(self, wav_path: str) -> None:
+        if not wav_path or not Path(wav_path).is_file():
+            return
+        self._player.stop()
+        self._player.setSource(QUrl.fromLocalFile(wav_path))
+        self._player.play()
+
+    # ------------------------------------------------------------------ Generation
+    def current_voice_config(self) -> dict:
+        use_clone = self.radio_clone.isChecked()
+        ref = self._ref_wav_path if (use_clone and self._ref_wav_path) else ""
+        ptxt = self.txt_prompt_text.text().strip() if use_clone else ""
+        return {
+            "reference_wav_path": ref,
+            "prompt_wav_path": ref if (ref and ptxt) else "",
+            "prompt_text": ptxt,
+            "cfg_value": self.spin_cfg.value(),
+            "inference_timesteps": self.spin_steps.value(),
+            "vo_volume_pct": self.spin_vo_vol.value(),
+        }
+
+    def _generate_single_voice(self) -> None:
+        if self._clone_worker and self._clone_worker.isRunning():
+            return
+        text = self.txt_tts.toPlainText().strip()
+        if not text:
+            QMessageBox.information(self, "VoxCPM2", "សូមសរសេរអត្ថបទដែលចង់ Clone ជាមុនសិន។")
+            return
+        cfg = self.current_voice_config()
+        if self.radio_clone.isChecked() and not cfg["reference_wav_path"]:
+            QMessageBox.information(self, "VoxCPM2", "សូមថតសម្លេង ឬរើសសម្លេងគំរូរបស់បងជាមុនសិន!")
+            return
+
+        out_wav = str(Path(tempfile.gettempdir()) / f"onc_cloned_{uuid.uuid4().hex[:8]}.wav")
+        job = VoiceJobItem(
+            text=text,
+            output_wav=out_wav,
+            reference_wav_path=cfg["reference_wav_path"],
+            prompt_wav_path=cfg["prompt_wav_path"],
+            prompt_text=cfg["prompt_text"],
+            cfg_value=cfg["cfg_value"],
+            inference_timesteps=cfg["inference_timesteps"],
+        )
+
+        self.btn_generate.setEnabled(False)
+        self.btn_batch_clone.setEnabled(False)
+        self.lbl_gen_status.setStyleSheet("color: #38bdf8;")
+        self.lbl_gen_status.setText("កំពុងដំណើរការ VoxCPM2 (លើកដំបូងអាចចំណាយពេល Download Model)...")
+
+        self._clone_worker = VoiceCloneWorker([job], parent=self)
+        self._clone_worker.status_update.connect(self.lbl_gen_status.setText)
+        self._clone_worker.finished_clone.connect(self._on_single_clone_done)
+        self._clone_worker.start()
+
+    def _on_single_clone_done(self, ok: bool, payload: object) -> None:
+        self.btn_generate.setEnabled(True)
+        self.btn_batch_clone.setEnabled(True)
+        if not ok:
+            self.lbl_gen_status.setStyleSheet("color: #f87171;")
+            self.lbl_gen_status.setText(f"បរាជ័យ: {payload}")
+            return
+
+        results = payload if isinstance(payload, list) else []
+        if results:
+            self._generated_wav_path = results[0].get("output_wav", "")
+            self.btn_play_gen.setEnabled(True)
+            self.btn_save_wav.setEnabled(True)
+            self.btn_attach_video.setEnabled(True)
+            self.lbl_gen_status.setStyleSheet("color: #34d399;")
+            self.lbl_gen_status.setText("Clone សម្លេងខ្មែររួចរាល់! ចុច 'ស្ដាប់' ឬ 'ដាក់សម្លេងនេះចូលវីដេអូ'។")
+
+    def _emit_batch_clone(self) -> None:
+        cfg = self.current_voice_config()
+        if self.radio_clone.isChecked() and not cfg["reference_wav_path"]:
+            QMessageBox.information(self, "VoxCPM2", "សូមថតសម្លេង ឬរើសសម្លេងគំរូរបស់បងជាមុនសិន!")
+            return
+        self.request_batch_clone.emit(cfg)
+
+    def _save_generated_wav(self) -> None:
+        if not self._generated_wav_path or not Path(self._generated_wav_path).is_file():
+            return
+        p, _ = QFileDialog.getSaveFileName(self, "Save Cloned Voice", "cloned_khmer.wav", "WAV Audio (*.wav)")
+        if p:
+            shutil.copy2(self._generated_wav_path, p)
+
+    def shutdown(self) -> None:
+        self._player.stop()
+        if self._is_recording:
+            self._recorder.stop()
+        if self._install_worker and self._install_worker.isRunning():
+            self._install_worker.wait(2000)
+        if self._clone_worker and self._clone_worker.isRunning():
+            self._clone_worker.request_cancel()
+            self._clone_worker.wait(2000)
