@@ -114,8 +114,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងធម្មជាតិ ស្មើស្អាត ដូចការនិយាយប្រចាំថ្ងៃ",
         "accent": "#64748b",
         "energy": 0.45,
+        "default_gender": "male",
+        "sample_text_km": "សួស្ដីបងប្អូន នេះជាសម្លេងគំរូធម្មជាតិ សម្រាប់ប្រើប្រាស់ក្នុងវីដេអូ។",
         "clone_prompt": "",
         "design_prompt": "A clear, warm, natural adult speaking voice with steady natural pace",
+        "design_prompt_male": "A clear, warm, natural adult male speaking voice with steady natural pace",
+        "design_prompt_female": "A clear, gentle, natural young adult female speaking voice with steady pace",
         "cfg": 2.0,
         "steps": 10,
     },
@@ -129,8 +133,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងរស់រវើក ស្វាហាប់ បែបផ្សព្វផ្សាយលក់ផលិតផល",
         "accent": "#f59e0b",
         "energy": 0.92,
+        "default_gender": "male",
+        "sample_text_km": "ប្រូម៉ូសិនពិសេសថ្ងៃនេះ បញ្ចុះតម្លៃ ៥០ ភាគរយ ចំនួនមានកំណត់!",
         "clone_prompt": "energetic commercial announcer, enthusiastic, bright upbeat tone, persuasive, slightly faster pace",
         "design_prompt": "An energetic, enthusiastic commercial announcer with a bright, confident, upbeat and persuasive voice",
+        "design_prompt_male": "An energetic, enthusiastic adult male commercial announcer with a bright, punchy, upbeat and persuasive voice",
+        "design_prompt_female": "An energetic, cheerful young adult female commercial announcer with a bright, bubbly, persuasive voice",
         "cfg": 2.2,
         "steps": 12,
     },
@@ -144,8 +152,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងប្រុសរឹងមាំ កក់ក្ដៅ មានទំនុកចិត្ត បែប MC",
         "accent": "#38bdf8",
         "energy": 0.72,
-        "clone_prompt": "confident formal male broadcast host, warm deep resonant tone, authoritative, clear articulation",
+        "default_gender": "male",
+        "sample_text_km": "សូមគោរពជម្រាបសួរ និងស្វាគមន៍បងប្អូនមកកាន់កម្មវិធីពិសេសរបស់យើង!",
+        "clone_prompt": "confident formal broadcast host, warm deep resonant tone, authoritative, clear articulation",
         "design_prompt": "A charismatic, confident adult male MC and TV host with a warm, deep, resonant, authoritative voice",
+        "design_prompt_male": "A charismatic, confident adult male MC and TV host with a warm, deep, resonant, authoritative voice",
+        "design_prompt_female": "A charismatic, confident adult female MC and stage host with a strong, warm, clear voice",
         "cfg": 2.1,
         "steps": 12,
     },
@@ -159,8 +171,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងស្រីភ្លឺថ្លា សុភាពរាបសា ផ្អែមល្ហែម បែប MC",
         "accent": "#ec4899",
         "energy": 0.68,
-        "clone_prompt": "elegant poised female broadcast host, bright warm polite tone, clear articulation",
+        "default_gender": "female",
+        "sample_text_km": "សួស្ដីបងប្អូនទាំងអស់គ្នា រីករាយដែលបានជួបគ្នាក្នុងកម្មវិធីថ្ងៃនេះចាស៎។",
+        "clone_prompt": "elegant poised broadcast host, bright warm polite tone, clear articulation",
         "design_prompt": "An elegant, poised young adult female TV host and MC with a bright, warm, gentle, and welcoming voice",
+        "design_prompt_male": "A warm, polite, poised young adult male TV host with a bright, welcoming, and articulate voice",
+        "design_prompt_female": "An elegant, poised young adult female TV host and MC with a bright, warm, gentle, and welcoming voice",
         "cfg": 2.1,
         "steps": 12,
     },
@@ -174,8 +190,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងយុវវ័យ រាក់ទាក់ និយាយធម្មជាតិបែប TikTok/Reels",
         "accent": "#a855f7",
         "energy": 0.80,
+        "default_gender": "male",
+        "sample_text_km": "ហេឡូអ្នកទាំងអស់គ្នា ថ្ងៃនេះខ្ញុំមានតិចនិកល្អមួយចង់ចែករំលែក!",
         "clone_prompt": "friendly casual social media content creator, expressive, lively, engaging, modern upbeat rhythm",
         "design_prompt": "A young, expressive social media creator with a friendly, casual, lively, and engaging conversational tone",
+        "design_prompt_male": "A young adult male social media creator with a friendly, casual, lively, and engaging conversational tone",
+        "design_prompt_female": "A young adult female social media creator with a bright, lively, casual, and expressive conversational tone",
         "cfg": 2.0,
         "steps": 10,
     },
@@ -189,8 +209,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងហ្មត់ចត់ ច្បាស់លាស់ ស្មើនឹងធឹង បែបទូរទស្សន៍",
         "accent": "#6366f1",
         "energy": 0.58,
+        "default_gender": "male",
+        "sample_text_km": "ជាបន្តទៅទៀតនេះ សូមប្រិយមិត្តតាមដានព័ត៌មានសំខាន់ៗប្រចាំថ្ងៃ។",
         "clone_prompt": "calm professional news anchor, serious, steady measured pace, crisp formal pronunciation",
         "design_prompt": "A calm, composed professional news anchor with a steady, clear, objective, formal broadcast voice",
+        "design_prompt_male": "A calm, composed adult male news anchor with a steady, crisp, authoritative, formal broadcast voice",
+        "design_prompt_female": "A calm, composed adult female news anchor with a clear, crisp, objective, formal broadcast voice",
         "cfg": 2.2,
         "steps": 12,
     },
@@ -204,8 +228,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងកក់ក្ដៅ ស្រទន់ បែបនិទានរឿង ឬវីដេអូអប់រំ",
         "accent": "#10b981",
         "energy": 0.50,
+        "default_gender": "female",
+        "sample_text_km": "កាលពីព្រេងនាយ មានរឿងរ៉ាវដ៏គួរឲ្យចាប់អារម្មណ៍មួយនៅក្នុងភូមិដ៏ស្ងប់ស្ងាត់។",
         "clone_prompt": "warm gentle expressive storyteller, soothing calm pace, emotional narration",
         "design_prompt": "A warm, gentle, expressive storyteller with a soothing, calm, emotional voice and measured pacing",
+        "design_prompt_male": "A warm, gentle adult male storyteller with a deep, soothing, expressive, and measured narrative voice",
+        "design_prompt_female": "A warm, gentle adult female storyteller with a soft, soothing, expressive, and measured narrative voice",
         "cfg": 1.9,
         "steps": 12,
     },
@@ -219,8 +247,12 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងរំភើប លឿន ខ្លាំងក្លា បែបកីឡា ឬព្រឹត្តិការណ៍",
         "accent": "#f43f5e",
         "energy": 1.0,
+        "default_gender": "male",
+        "sample_text_km": "អស្ចារ្យមែនទែនបងប្អូន! គ្រាន់តែប៉ុន្មានវិនាទីទៀតប៉ុណ្ណោះ ពិតជាគួរឲ្យរំភើបណាស់!",
         "clone_prompt": "very excited, passionate, high energy, fast dynamic pace, strong projection",
         "design_prompt": "A passionate, high-energy commentator with an excited, dynamic, fast-paced voice",
+        "design_prompt_male": "A passionate, high-energy male sports commentator with an excited, powerful, fast-paced voice",
+        "design_prompt_female": "A passionate, high-energy female live commentator with an excited, vibrant, fast-paced voice",
         "cfg": 2.3,
         "steps": 10,
     },
@@ -234,12 +266,38 @@ VOICE_STYLE_PRESETS: list[dict[str, object]] = [
         "desc_km": "សម្លេងស្រទន់ យឺតៗ ស្ងប់ស្ងាត់ ផ្អែមត្រជាក់ចិត្ត",
         "accent": "#14b8a6",
         "energy": 0.30,
+        "default_gender": "female",
+        "sample_text_km": "សម្រាកចិត្តឲ្យស្ងប់ ហើយស្តាប់រឿងល្អៗជាមួយគ្នានៅរាត្រីនេះណា។",
         "clone_prompt": "soft, gentle, relaxed, calm soothing tone, slightly slower pace",
         "design_prompt": "A soft-spoken, calm, gentle voice with a relaxed, soothing, and unhurried delivery",
+        "design_prompt_male": "A soft-spoken, calm adult male voice with a warm, gentle, relaxed, and soothing delivery",
+        "design_prompt_female": "A soft-spoken, calm young adult female voice with a sweet, gentle, relaxed, and soothing delivery",
         "cfg": 1.8,
         "steps": 12,
     },
 ]
+
+
+def resolve_voice_style_prompt(preset: dict[str, object], is_clone: bool, gender: str = "male") -> str:
+    """Return appropriate VoxCPM2 style description for mode + gender."""
+    if is_clone:
+        base = str(preset.get("clone_prompt", "")).strip()
+        if not base:
+            return ""
+        return base
+    g_key = "design_prompt_female" if gender == "female" else "design_prompt_male"
+    return str(preset.get(g_key) or preset.get("design_prompt") or "").strip()
+
+
+def get_voice_sample_path(style_id: str, gender: str = "male") -> Path | None:
+    """Return path to bundled preview sample audio for (style_id, gender) if present."""
+    g = "female" if gender == "female" else "male"
+    samples_dir = _app_root() / "assets" / "voice_samples"
+    for ext in ("mp3", "wav", "ogg"):
+        p = samples_dir / f"{style_id}_{g}.{ext}"
+        if p.is_file():
+            return p
+    return None
 
 
 class VoxCpmInstallWorker(QThread):

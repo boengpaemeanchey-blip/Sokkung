@@ -9,6 +9,7 @@ from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
 
 from app.ui.main_window import MainWindow
+from app.ui.theme import build_dark_palette
 
 
 def _preload_bundled_fonts() -> str:
@@ -39,6 +40,7 @@ def _preload_bundled_fonts() -> str:
 def main() -> int:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setPalette(build_dark_palette())
     app.setApplicationName("ONC Caption Studio")
     ui_font_family = _preload_bundled_fonts()
     app.setFont(QFont(ui_font_family, 10))

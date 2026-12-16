@@ -83,7 +83,7 @@ from app.models import (
 from app.settings_manager import AppSettings, load_app_settings, save_app_settings
 from app.ui.preview_widget import VideoPreviewWidget
 from app.ui.settings_dialog import SettingsDialog
-from app.ui.theme import DARK_STYLESHEET
+from app.ui.theme import DARK_STYLESHEET, build_dark_palette
 from app.ui.voice_tab import VoiceCloneTab
 from app.updater import UpdateCheckWorker, UpdateInfo
 from app.voice_cloner import VoiceCloneWorker, VoiceJobItem
@@ -220,6 +220,9 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.resize(1380, 860)
         self.setMinimumSize(1120, 720)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.setPalette(build_dark_palette())
         self.setStyleSheet(DARK_STYLESHEET)
         self._icon_path = self._app_root() / "assets" / "app_icon.ico"
         if self._icon_path.is_file():

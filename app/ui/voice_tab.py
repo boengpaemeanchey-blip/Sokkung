@@ -51,12 +51,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.ui.theme import build_dark_palette
 from app.voice_cloner import (
     VOICE_STYLE_PRESETS,
     VoiceCloneWorker,
     VoiceJobItem,
     VoxCpmInstallWorker,
+    get_voice_sample_path,
     is_voxcpm_installed,
+    resolve_voice_style_prompt,
 )
 from app.voice_profiles import (
     VoiceProfile,
@@ -372,16 +375,16 @@ class VoiceStyleCarousel(QWidget):
             chip = self._chip_btns[i]
             if is_cur:
                 c = QColor(accent)
-                tint = f"rgba({c.red()}, {c.green()}, {c.blue()}, 55)"
+                tint = f"rgba({c.red()}, {c.green()}, {c.blue()}, 75)"
                 chip.setStyleSheet(
-                    f"QPushButton {{ background-color: {tint}; border: 1.5px solid {accent}; "
-                    f"border-radius: 7px; color: #ffffff; font-size: 11px; padding: 5px 6px; }}"
+                    f"QPushButton {{ background-color: {tint}; border: 2px solid {accent}; "
+                    f"border-radius: 8px; color: #ffffff; font-size: 13px; padding: 6px 8px; }}"
                 )
             else:
                 chip.setStyleSheet(
-                    "QPushButton { background-color: #161c2a; border: 1px solid #2b354d; "
-                    "border-radius: 7px; color: #cbd5e1; font-size: 11px; padding: 5px 6px; }"
-                    f"QPushButton:hover {{ border-color: {accent}; background-color: #1f273b; color: #ffffff; }}"
+                    "QPushButton { background-color: #1e263b; border: 1px solid #364363; "
+                    "border-radius: 8px; color: #f1f5f9; font-size: 13px; padding: 6px 8px; }"
+                    f"QPushButton:hover {{ border-color: {accent}; background-color: #28334f; color: #ffffff; }}"
                 )
 
 
@@ -417,6 +420,8 @@ class VoiceCloneTab(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._lang = "km"
+        self._gender = "male"
+        self._playing_sample = False
         self._profiles: list[VoiceProfile] = []
         self._ref_wav_path: str = ""
         self._generated_wav_path: str = ""
@@ -426,11 +431,12 @@ class VoiceCloneTab(QWidget):
         self._install_worker: VoxCpmInstallWorker | None = None
         self._clone_worker: VoiceCloneWorker | None = None
 
-        # Audio playback for reference & generated clips
+        # Audio playback for reference, preview samples & generated clips
         self._player = QMediaPlayer(self)
         self._audio_out = QAudioOutput(self)
         self._audio_out.setVolume(1.0)
         self._player.setAudioOutput(self._audio_out)
+        self._player.playbackStateChanged.connect(self._on_player_state_changed)
 
         # Microphone capture setup
         self._capture = QMediaCaptureSession(self)
@@ -458,6 +464,12 @@ class VoiceCloneTab(QWidget):
             self.style_carousel.set_language(lang)
         if hasattr(self, "lbl_voice_style"):
             self.lbl_voice_style.setText("Style សម្លេង:" if lang == "km" else "Voice Style:")
+        if hasattr(self, "lbl_gender"):
+            self.lbl_gender.setText("ភេទសម្លេង:" if lang == "km" else "Voice Gender:")
+            self.btn_gender_male.setText("👨 សម្លេងប្រុស" if lang == "km" else "👨 Male")
+            self.btn_gender_female.setText("👩 សម្លេងស្រី" if lang == "km" else "👩 Female")
+            if not self._playing_sample:
+                self.btn_preview_style.setText("▶ ស្ដាប់គំរូ Style" if lang == "km" else "▶ Preview Sample")
 
     def set_caption_text(self, text: str) -> None:
         if text.strip():
@@ -509,6 +521,7 @@ class VoiceCloneTab(QWidget):
 
         prof_row = QHBoxLayout()
         self.cmb_profiles = QComboBox()
+        self.cmb_profiles.view().setPalette(build_dark_palette())
         self.cmb_profiles.currentIndexChanged.connect(self._on_profile_selected)
         self.btn_del_profile = QPushButton("លុប")
         self.btn_del_profile.setObjectName("DangerSoftBtn")
@@ -521,6 +534,7 @@ class VoiceCloneTab(QWidget):
         # Mic selector + Record button
         mic_row = QHBoxLayout()
         self.cmb_mics = QComboBox()
+        self.cmb_mics.view().setPalette(build_dark_palette())
         self.btn_record = QPushButton("ថតសម្លេង")
         self.btn_record.setObjectName("DangerBtn")
         self.btn_record.clicked.connect(self._toggle_record_mic)
@@ -572,13 +586,40 @@ class VoiceCloneTab(QWidget):
         mode_row.addWidget(self.radio_design)
         glay.addLayout(mode_row)
 
+        # Gender Selector (Male / Female) + Instant Sample Preview
+        gender_row = QHBoxLayout()
+        gender_row.setSpacing(6)
+        self.lbl_gender = QLabel("ភេទសម្លេង:")
+        self.btn_gender_male = QPushButton("👨 សម្លេងប្រុស")
+        self.btn_gender_female = QPushButton("👩 សម្លេងស្រី")
+        for b in (self.btn_gender_male, self.btn_gender_female):
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_gender_male.setChecked(True)
+        self.btn_gender_male.clicked.connect(lambda: self._set_gender("male"))
+        self.btn_gender_female.clicked.connect(lambda: self._set_gender("female"))
+
+        self.btn_preview_style = QPushButton("▶ ស្ដាប់គំរូ Style")
+        self.btn_preview_style.setObjectName("InfoBtn")
+        self.btn_preview_style.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preview_style.clicked.connect(self._toggle_play_style_sample)
+
+        gender_row.addWidget(self.lbl_gender)
+        gender_row.addWidget(self.btn_gender_male)
+        gender_row.addWidget(self.btn_gender_female)
+        gender_row.addStretch()
+        gender_row.addWidget(self.btn_preview_style)
+        glay.addLayout(gender_row)
+        self._refresh_gender_buttons()
+
         # Speaking Style / Role Presets with Animated Carousel + Quick Dropdown
         style_row = QHBoxLayout()
         self.lbl_voice_style = QLabel("Style សម្លេង:")
         self.cmb_voice_style = QComboBox()
+        self.cmb_voice_style.view().setPalette(build_dark_palette())
         for preset in VOICE_STYLE_PRESETS:
             self.cmb_voice_style.addItem(f"{preset['icon']} {preset['label_km']}", preset)
-        self.cmb_voice_style.currentIndexChanged.connect(self._on_voice_style_changed)
+        self.cmb_voice_style.currentIndexChanged.connect(lambda _idx: self._on_voice_style_changed(from_preset=True))
         style_row.addWidget(self.lbl_voice_style)
         style_row.addWidget(self.cmb_voice_style, 1)
         glay.addLayout(style_row)
@@ -836,21 +877,90 @@ class VoiceCloneTab(QWidget):
     def _play_wav(self, wav_path: str) -> None:
         if not wav_path or not Path(wav_path).is_file():
             return
+        self._playing_sample = False
         self._player.stop()
         self._player.setSource(QUrl.fromLocalFile(wav_path))
         self._player.play()
 
+    def _on_player_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        if hasattr(self, "btn_preview_style"):
+            if playing and self._playing_sample:
+                self.btn_preview_style.setText("⏹ ឈប់ស្ដាប់")
+                self.style_carousel.set_boost(True)
+            else:
+                self.btn_preview_style.setText("▶ ស្ដាប់គំរូ Style" if self._lang == "km" else "▶ Preview Sample")
+                if not playing:
+                    self._playing_sample = False
+                    if not (self._clone_worker and self._clone_worker.isRunning()):
+                        self.style_carousel.set_boost(False)
+
+    def _toggle_play_style_sample(self) -> None:
+        if self._playing_sample and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.stop()
+            return
+        preset = self.cmb_voice_style.currentData()
+        if not isinstance(preset, dict):
+            return
+        sample = get_voice_sample_path(str(preset.get("id", "default")), self._gender)
+        if sample is None:
+            QMessageBox.information(
+                self,
+                "Voice Preview",
+                "រកមិនឃើញឯកសារសម្លេងគំរូសម្រាប់ Style នេះទេ។",
+            )
+            return
+        self._player.stop()
+        self._playing_sample = True
+        self._player.setSource(QUrl.fromLocalFile(str(sample)))
+        self._player.play()
+
+    def _refresh_gender_buttons(self) -> None:
+        is_m = self._gender == "male"
+        self.btn_gender_male.setChecked(is_m)
+        self.btn_gender_female.setChecked(not is_m)
+        self.btn_gender_male.setStyleSheet(
+            "QPushButton { background-color: rgba(56, 189, 248, 68); border: 1.5px solid #38bdf8; "
+            "border-radius: 7px; color: #ffffff; font-size: 12px; padding: 5px 10px; }"
+            if is_m
+            else "QPushButton { background-color: #1b2234; border: 1px solid #313d5a; "
+            "border-radius: 7px; color: #cbd5e1; font-size: 12px; padding: 5px 10px; }"
+        )
+        self.btn_gender_female.setStyleSheet(
+            "QPushButton { background-color: rgba(236, 72, 153, 68); border: 1.5px solid #ec4899; "
+            "border-radius: 7px; color: #ffffff; font-size: 12px; padding: 5px 10px; }"
+            if not is_m
+            else "QPushButton { background-color: #1b2234; border: 1px solid #313d5a; "
+            "border-radius: 7px; color: #cbd5e1; font-size: 12px; padding: 5px 10px; }"
+        )
+
+    def _set_gender(self, gender: str) -> None:
+        self._gender = "female" if gender == "female" else "male"
+        self._refresh_gender_buttons()
+        self._on_voice_style_changed(from_preset=False)
+        if self._playing_sample and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.stop()
+            self._toggle_play_style_sample()
+
     # ------------------------------------------------------------------ Generation
-    def _on_voice_style_changed(self) -> None:
+    def _on_voice_style_changed(self, from_preset: bool = False) -> None:
         idx = self.cmb_voice_style.currentIndex()
         if hasattr(self, "style_carousel"):
             self.style_carousel.set_index(idx, animate=True, emit=False)
         preset = self.cmb_voice_style.currentData()
         if not isinstance(preset, dict):
             return
+        if from_preset:
+            pid = str(preset.get("id", ""))
+            if pid == "male_host":
+                self._gender = "male"
+                self._refresh_gender_buttons()
+            elif pid == "female_host":
+                self._gender = "female"
+                self._refresh_gender_buttons()
         is_clone = self.radio_clone.isChecked()
-        prompt_key = "clone_prompt" if is_clone else "design_prompt"
-        self.txt_style_prompt.setText(str(preset.get(prompt_key, "")))
+        prompt = resolve_voice_style_prompt(preset, is_clone=is_clone, gender=self._gender)
+        self.txt_style_prompt.setText(prompt)
         self.spin_cfg.setValue(float(preset.get("cfg", 2.0)))
         self.spin_steps.setValue(int(preset.get("steps", 10)))
 

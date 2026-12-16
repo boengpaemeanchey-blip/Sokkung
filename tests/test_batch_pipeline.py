@@ -370,9 +370,9 @@ def main() -> int:
         frame_img = QImage.fromData(extract_frame_png(rmulti[0][2], 1.0), "PNG")
         assert not frame_img.isNull()
 
-        # 9. Test Voice Style Presets UI in Clone & Design modes
-        print("Step 9: Testing VoiceCloneTab style presets...", flush=True)
-        from app.voice_cloner import VOICE_STYLE_PRESETS
+        # 9. Test Voice Style Presets, Gender Toggle & Sample Previews
+        print("Step 9: Testing VoiceCloneTab style presets, gender & samples...", flush=True)
+        from app.voice_cloner import VOICE_STYLE_PRESETS, get_voice_sample_path
 
         win3 = MainWindow()
         vt = win3.voice_tab
@@ -386,10 +386,25 @@ def main() -> int:
         assert cfg_clone_promo["prompt_wav_path"] == ""
 
         vt.radio_design.setChecked(True)
+        vt.cmb_voice_style.setCurrentIndex(1)  # promo_ad
+        vt._set_gender("male")
+        assert "male" in vt.current_voice_config()["style_prompt"].lower()
+        vt._set_gender("female")
+        assert "female" in vt.current_voice_config()["style_prompt"].lower()
+
         vt.cmb_voice_style.setCurrentIndex(3)  # female_host
         cfg_design_host = vt.current_voice_config()
         assert cfg_design_host["reference_wav_path"] == ""
         assert "female" in cfg_design_host["style_prompt"].lower()
+
+        # Verify all 18 Khmer style preview audio files exist
+        sample_count = sum(
+            1
+            for p in VOICE_STYLE_PRESETS
+            for g in ("male", "female")
+            if get_voice_sample_path(str(p["id"]), g) is not None
+        )
+        assert sample_count == 18, f"Expected 18 voice preview samples, found {sample_count}"
         win3._enc_thread.wait(5000)
         win3.close()
 

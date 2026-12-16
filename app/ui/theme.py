@@ -1,5 +1,27 @@
 """Color-coded modern studio stylesheet using AKbalthom Freedom Plus across the entire UI."""
 
+from PySide6.QtGui import QColor, QPalette
+
+
+def build_dark_palette() -> QPalette:
+    """Return a dark QPalette so Fusion popups (ComboBox lists, menus) never flash white."""
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor("#0d1017"))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor("#eef2f9"))
+    pal.setColor(QPalette.ColorRole.Base, QColor("#131926"))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#182032"))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#171c28"))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#f8fafc"))
+    pal.setColor(QPalette.ColorRole.Text, QColor("#f8fafc"))
+    pal.setColor(QPalette.ColorRole.Button, QColor("#1e2536"))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor("#f1f5f9"))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor("#6366f1"))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#64748b"))
+    return pal
+
+
 DARK_STYLESHEET = """
 QMainWindow, QDialog {
     background-color: #0d1017;
@@ -264,12 +286,34 @@ QComboBox::down-arrow {
 }
 
 QComboBox QAbstractItemView {
-    background-color: #171c28;
-    border: 1px solid #36415c;
+    background-color: #131926;
+    border: 1.5px solid #38bdf8;
     border-radius: 8px;
     padding: 4px;
-    selection-background-color: #6366f1;
+    outline: 0;
+    selection-background-color: #4f46e5;
+    selection-color: #ffffff;
+    color: #f8fafc;
+}
+QComboBox QAbstractItemView::item {
+    background-color: #131926;
+    color: #f8fafc;
+    min-height: 28px;
+    padding: 4px 10px;
+    border-radius: 5px;
+}
+QComboBox QAbstractItemView::item:hover {
+    background-color: #253352;
     color: #ffffff;
+}
+QComboBox QAbstractItemView::item:selected {
+    background-color: #4f46e5;
+    color: #ffffff;
+}
+QComboBoxPrivateContainer {
+    background-color: #131926;
+    border: 1.5px solid #38bdf8;
+    border-radius: 0px;
 }
 
 /* Tabs */
