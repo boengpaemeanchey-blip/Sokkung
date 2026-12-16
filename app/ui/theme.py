@@ -243,13 +243,31 @@ QCheckBox::indicator:checked {
 }
 
 QComboBox::drop-down {
-    border: none;
-    width: 22px;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 26px;
+    border-left: 1px solid #2d374e;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    background-color: #192133;
+}
+QComboBox::drop-down:hover {
+    background-color: #25314d;
+}
+QComboBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 6px solid #38bdf8;
+    margin-top: 2px;
 }
 
 QComboBox QAbstractItemView {
     background-color: #171c28;
     border: 1px solid #36415c;
+    border-radius: 8px;
+    padding: 4px;
     selection-background-color: #6366f1;
     color: #ffffff;
 }

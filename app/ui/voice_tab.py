@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import QColor, QPainter, QPaintEvent
 from PySide6.QtMultimedia import (
     QAudioInput,
     QAudioOutput,
@@ -23,6 +35,8 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGraphicsOpacityEffect,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -51,6 +65,324 @@ from app.voice_profiles import (
     list_voice_profiles,
     save_voice_profile,
 )
+
+
+class _MotionWaveWidget(QWidget):
+    """Animated equalizer bars reflecting the active voice style's energy."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(58, 38)
+        self._accent = QColor("#38bdf8")
+        self._energy = 0.5
+        self._boosted = False
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    def set_style(self, accent_hex: str, energy: float) -> None:
+        self._accent = QColor(accent_hex)
+        self._energy = max(0.2, min(1.0, float(energy)))
+        self.update()
+
+    def set_boost(self, boosted: bool) -> None:
+        self._boosted = boosted
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self) -> None:
+        speed = 0.28 if self._boosted else (0.09 + self._energy * 0.12)
+        self._phase = (self._phase + speed) % (math.tau * 4)
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bars = 9
+        w = self.width()
+        h = self.height()
+        gap = 3.0
+        bar_w = (w - gap * (bars - 1)) / bars
+        amp_scale = 1.0 if self._boosted else (0.45 + 0.55 * self._energy)
+        for i in range(bars):
+            val = 0.25 + 0.75 * abs(math.sin(self._phase + i * 0.68))
+            bh = max(5.0, (h - 6.0) * val * amp_scale)
+            bx = i * (bar_w + gap)
+            by = (h - bh) / 2.0
+            col = QColor(self._accent)
+            col.setAlpha(155 + int(90 * val))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(bx, by, bar_w, bh), bar_w / 2.0, bar_w / 2.0)
+        p.end()
+
+
+class _AnimatedStyleStage(QFrame):
+    """Clipped slide stage animating smooth horizontal slide + fade transitions."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(84)
+        self.setStyleSheet("QFrame { background: transparent; border: none; }")
+        self._index = 0
+        self._lang = "km"
+        self._anim_group: QParallelAnimationGroup | None = None
+
+        self._active_card = QFrame(self)
+        self._active_card.setObjectName("ActiveStyleCard")
+        cl = QHBoxLayout(self._active_card)
+        cl.setContentsMargins(12, 8, 12, 8)
+        cl.setSpacing(10)
+
+        self.lbl_icon = QLabel("🎙️")
+        self.lbl_icon.setFixedSize(44, 44)
+        self.lbl_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cl.addWidget(self.lbl_icon)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self.lbl_title = QLabel()
+        self.lbl_title.setStyleSheet("font-size: 14px; color: #ffffff; background: transparent; border: none;")
+        self.lbl_desc = QLabel()
+        self.lbl_desc.setWordWrap(True)
+        self.lbl_desc.setStyleSheet("font-size: 11px; color: #cbd5e1; background: transparent; border: none;")
+        text_col.addWidget(self.lbl_title)
+        text_col.addWidget(self.lbl_desc)
+        cl.addLayout(text_col, 1)
+
+        self.wave = _MotionWaveWidget()
+        cl.addWidget(self.wave)
+
+        self._ghost = QLabel(self)
+        self._ghost.hide()
+        self._ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._apply_preset(0)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._active_card.setGeometry(0, 0, self.width(), self.height())
+        if self._ghost.isVisible():
+            self._ghost.resize(self.width(), self.height())
+
+    def _apply_preset(self, idx: int) -> None:
+        preset = VOICE_STYLE_PRESETS[idx]
+        accent = str(preset.get("accent", "#38bdf8"))
+        c = QColor(accent)
+        bg_rgba = f"rgba({c.red()}, {c.green()}, {c.blue()}, 42)"
+        icon_bg = f"rgba({c.red()}, {c.green()}, {c.blue()}, 55)"
+        self._active_card.setStyleSheet(
+            f"QFrame#ActiveStyleCard {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+            f"stop:0 {bg_rgba}, stop:1 #111827); "
+            f"border: 1.5px solid {accent}; border-radius: 10px; }}"
+        )
+        self.lbl_icon.setText(str(preset.get("icon", "🎙️")))
+        self.lbl_icon.setStyleSheet(
+            f"font-size: 20px; background: {icon_bg}; border: 1px solid {accent}; "
+            f"border-radius: 10px; color: #ffffff;"
+        )
+        tkey = "label_km" if self._lang == "km" else "label_en"
+        self.lbl_title.setText(str(preset.get(tkey, "")))
+        self.lbl_desc.setText(str(preset.get("desc_km", "")))
+        self.wave.set_style(accent, float(preset.get("energy", 0.5)))
+
+    def set_language(self, lang: str) -> None:
+        self._lang = lang
+        self._apply_preset(self._index)
+
+    def show_style(self, idx: int, animate: bool = True) -> None:
+        if not (0 <= idx < len(VOICE_STYLE_PRESETS)):
+            return
+        old_idx = self._index
+        self._index = idx
+        w = max(120, self.width())
+        h = self.height()
+
+        if not animate or old_idx == idx or w <= 0 or not self.isVisible():
+            self._apply_preset(idx)
+            self._active_card.setGeometry(0, 0, w, h)
+            return
+
+        if self._anim_group is not None:
+            self._anim_group.stop()
+            self._ghost.hide()
+            self._active_card.setGraphicsEffect(None)
+            self._ghost.setGraphicsEffect(None)
+
+        snap = self._active_card.grab()
+        self._ghost.setPixmap(snap)
+        self._ghost.setGeometry(0, 0, w, h)
+        self._ghost.show()
+        self._ghost.raise_()
+        self._active_card.raise_()
+
+        self._apply_preset(idx)
+        direction = 1 if idx > old_idx else -1
+        shift = min(w, 160)
+
+        eff_out = QGraphicsOpacityEffect(self._ghost)
+        eff_in = QGraphicsOpacityEffect(self._active_card)
+        self._ghost.setGraphicsEffect(eff_out)
+        self._active_card.setGraphicsEffect(eff_in)
+
+        a_out_pos = QPropertyAnimation(self._ghost, b"pos")
+        a_out_pos.setDuration(260)
+        a_out_pos.setStartValue(QPoint(0, 0))
+        a_out_pos.setEndValue(QPoint(-direction * shift, 0))
+        a_out_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        a_out_op = QPropertyAnimation(eff_out, b"opacity")
+        a_out_op.setDuration(220)
+        a_out_op.setStartValue(1.0)
+        a_out_op.setEndValue(0.0)
+
+        a_in_pos = QPropertyAnimation(self._active_card, b"pos")
+        a_in_pos.setDuration(260)
+        a_in_pos.setStartValue(QPoint(direction * shift, 0))
+        a_in_pos.setEndValue(QPoint(0, 0))
+        a_in_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        a_in_op = QPropertyAnimation(eff_in, b"opacity")
+        a_in_op.setDuration(260)
+        a_in_op.setStartValue(0.0)
+        a_in_op.setEndValue(1.0)
+        a_in_op.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        grp = QParallelAnimationGroup(self)
+        for anim in (a_out_pos, a_out_op, a_in_pos, a_in_op):
+            grp.addAnimation(anim)
+
+        def _cleanup() -> None:
+            self._ghost.hide()
+            self._ghost.setGraphicsEffect(None)
+            self._active_card.setGraphicsEffect(None)
+            self._active_card.move(0, 0)
+
+        grp.finished.connect(_cleanup)
+        self._anim_group = grp
+        grp.start()
+
+
+class VoiceStyleCarousel(QWidget):
+    """Interactive animated slide deck + quick pill chips for choosing voice roles."""
+
+    style_selected = Signal(int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._current_idx = 0
+        self._lang = "km"
+        self._chip_btns: list[QPushButton] = []
+        self._dot_btns: list[QPushButton] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(6)
+
+        # Animated Spotlight Slide Row
+        stage_row = QHBoxLayout()
+        stage_row.setSpacing(6)
+        self.btn_prev = QPushButton("◀")
+        self.btn_prev.setObjectName("PresetBtn")
+        self.btn_prev.setFixedSize(30, 68)
+        self.btn_prev.clicked.connect(lambda: self._step(-1))
+
+        self.stage = _AnimatedStyleStage()
+
+        self.btn_next = QPushButton("▶")
+        self.btn_next.setObjectName("PresetBtn")
+        self.btn_next.setFixedSize(30, 68)
+        self.btn_next.clicked.connect(lambda: self._step(1))
+
+        stage_row.addWidget(self.btn_prev)
+        stage_row.addWidget(self.stage, 1)
+        stage_row.addWidget(self.btn_next)
+        lay.addLayout(stage_row)
+
+        # Slide Dots Indicator
+        dots_row = QHBoxLayout()
+        dots_row.setSpacing(5)
+        dots_row.addStretch()
+        for i in range(len(VOICE_STYLE_PRESETS)):
+            d = QPushButton()
+            d.setCursor(Qt.CursorShape.PointingHandCursor)
+            d.clicked.connect(lambda _=False, idx=i: self.set_index(idx, animate=True, emit=True))
+            self._dot_btns.append(d)
+            dots_row.addWidget(d)
+        dots_row.addStretch()
+        lay.addLayout(dots_row)
+
+        # 3x3 Quick-Tap Colorful Pill Grid
+        grid = QGridLayout()
+        grid.setSpacing(5)
+        for i, preset in enumerate(VOICE_STYLE_PRESETS):
+            btn = QPushButton(f"{preset['icon']} {preset['short_km']}")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, idx=i: self.set_index(idx, animate=True, emit=True))
+            self._chip_btns.append(btn)
+            grid.addWidget(btn, i // 3, i % 3)
+        lay.addLayout(grid)
+
+        self._refresh_indicators()
+
+    def _step(self, delta: int) -> None:
+        n = len(VOICE_STYLE_PRESETS)
+        nxt = (self._current_idx + delta) % n
+        self.set_index(nxt, animate=True, emit=True)
+
+    def set_language(self, lang: str) -> None:
+        self._lang = lang
+        key = "short_km" if lang == "km" else "short_en"
+        for i, preset in enumerate(VOICE_STYLE_PRESETS):
+            self._chip_btns[i].setText(f"{preset['icon']} {preset[key]}")
+        self.stage.set_language(lang)
+
+    def set_boost(self, boosted: bool) -> None:
+        self.stage.wave.set_boost(boosted)
+
+    def set_index(self, idx: int, animate: bool = True, emit: bool = False) -> None:
+        if not (0 <= idx < len(VOICE_STYLE_PRESETS)):
+            return
+        self._current_idx = idx
+        self.stage.show_style(idx, animate=animate)
+        self._refresh_indicators()
+        if emit:
+            self.style_selected.emit(idx)
+
+    def _refresh_indicators(self) -> None:
+        for i, preset in enumerate(VOICE_STYLE_PRESETS):
+            accent = str(preset.get("accent", "#38bdf8"))
+            is_cur = i == self._current_idx
+            dot = self._dot_btns[i]
+            if is_cur:
+                dot.setFixedSize(20, 7)
+                dot.setStyleSheet(f"background: {accent}; border: none; border-radius: 3px; padding: 0px;")
+            else:
+                dot.setFixedSize(7, 7)
+                dot.setStyleSheet("background: #334155; border: none; border-radius: 3px; padding: 0px;")
+
+            chip = self._chip_btns[i]
+            if is_cur:
+                c = QColor(accent)
+                tint = f"rgba({c.red()}, {c.green()}, {c.blue()}, 55)"
+                chip.setStyleSheet(
+                    f"QPushButton {{ background-color: {tint}; border: 1.5px solid {accent}; "
+                    f"border-radius: 7px; color: #ffffff; font-size: 11px; padding: 5px 6px; }}"
+                )
+            else:
+                chip.setStyleSheet(
+                    "QPushButton { background-color: #161c2a; border: 1px solid #2b354d; "
+                    "border-radius: 7px; color: #cbd5e1; font-size: 11px; padding: 5px 6px; }"
+                    f"QPushButton:hover {{ border-color: {accent}; background-color: #1f273b; color: #ffffff; }}"
+                )
 
 
 class _SectionCard(QFrame):
@@ -121,7 +453,9 @@ class VoiceCloneTab(QWidget):
             key = "label_km" if lang == "km" else "label_en"
             for i, preset in enumerate(VOICE_STYLE_PRESETS):
                 if i < self.cmb_voice_style.count():
-                    self.cmb_voice_style.setItemText(i, str(preset[key]))
+                    self.cmb_voice_style.setItemText(i, f"{preset['icon']} {preset[key]}")
+        if hasattr(self, "style_carousel"):
+            self.style_carousel.set_language(lang)
         if hasattr(self, "lbl_voice_style"):
             self.lbl_voice_style.setText("Style សម្លេង:" if lang == "km" else "Voice Style:")
 
@@ -238,16 +572,20 @@ class VoiceCloneTab(QWidget):
         mode_row.addWidget(self.radio_design)
         glay.addLayout(mode_row)
 
-        # Speaking Style / Role Presets (Promo, Host, Creator, etc.)
+        # Speaking Style / Role Presets with Animated Carousel + Quick Dropdown
         style_row = QHBoxLayout()
         self.lbl_voice_style = QLabel("Style សម្លេង:")
         self.cmb_voice_style = QComboBox()
         for preset in VOICE_STYLE_PRESETS:
-            self.cmb_voice_style.addItem(str(preset["label_km"]), preset)
+            self.cmb_voice_style.addItem(f"{preset['icon']} {preset['label_km']}", preset)
         self.cmb_voice_style.currentIndexChanged.connect(self._on_voice_style_changed)
         style_row.addWidget(self.lbl_voice_style)
         style_row.addWidget(self.cmb_voice_style, 1)
         glay.addLayout(style_row)
+
+        self.style_carousel = VoiceStyleCarousel()
+        self.style_carousel.style_selected.connect(self.cmb_voice_style.setCurrentIndex)
+        glay.addWidget(self.style_carousel)
 
         self.txt_style_prompt = QLineEdit()
         self.txt_style_prompt.setPlaceholderText("ពណ៌នា Style សម្លេង (ទុកទទេ = សម្លេងដើមធម្មតា)")
@@ -504,6 +842,9 @@ class VoiceCloneTab(QWidget):
 
     # ------------------------------------------------------------------ Generation
     def _on_voice_style_changed(self) -> None:
+        idx = self.cmb_voice_style.currentIndex()
+        if hasattr(self, "style_carousel"):
+            self.style_carousel.set_index(idx, animate=True, emit=False)
         preset = self.cmb_voice_style.currentData()
         if not isinstance(preset, dict):
             return
@@ -560,6 +901,7 @@ class VoiceCloneTab(QWidget):
 
         self.btn_generate.setEnabled(False)
         self.btn_batch_clone.setEnabled(False)
+        self.style_carousel.set_boost(True)
         self.lbl_gen_status.setStyleSheet("color: #38bdf8;")
         self.lbl_gen_status.setText("កំពុងដំណើរការ VoxCPM2 (លើកដំបូងអាចចំណាយពេល Download Model)...")
 
@@ -571,6 +913,7 @@ class VoiceCloneTab(QWidget):
     def _on_single_clone_done(self, ok: bool, payload: object) -> None:
         self.btn_generate.setEnabled(True)
         self.btn_batch_clone.setEnabled(True)
+        self.style_carousel.set_boost(False)
         if not ok:
             self.lbl_gen_status.setStyleSheet("color: #f87171;")
             self.lbl_gen_status.setText(f"បរាជ័យ: {payload}")

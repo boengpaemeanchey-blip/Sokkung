@@ -2372,6 +2372,7 @@ class MainWindow(QMainWindow):
         self.edit.voiceover_volume_pct = cfg.get("vo_volume_pct", 120)
         self.voice_tab.btn_batch_clone.setEnabled(False)
         self.voice_tab.btn_generate.setEnabled(False)
+        self.voice_tab.style_carousel.set_boost(True)
         self.lbl_status.setText(f"កំពុង Clone សម្លេងខ្មែរសម្រាប់ {len(jobs)} វីដេអូ...")
 
         self._batch_voice_worker = VoiceCloneWorker(jobs, parent=self)
@@ -2382,6 +2383,7 @@ class MainWindow(QMainWindow):
     def _on_batch_voice_clone_done(self, ok: bool, payload: object) -> None:
         self.voice_tab.btn_batch_clone.setEnabled(True)
         self.voice_tab.btn_generate.setEnabled(True)
+        self.voice_tab.style_carousel.set_boost(False)
         if not ok:
             QMessageBox.warning(self, "Batch Voice Clone Error", str(payload))
             return
