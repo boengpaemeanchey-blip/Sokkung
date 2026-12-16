@@ -96,10 +96,96 @@ class VoiceJobItem:
     reference_wav_path: str = ""
     prompt_wav_path: str = ""
     prompt_text: str = ""
+    style_prompt: str = ""
     cfg_value: float = 2.0
     inference_timesteps: int = 10
     denoise: bool = False
     tag: str = ""
+
+
+VOICE_STYLE_PRESETS: list[dict[str, object]] = [
+    {
+        "id": "default",
+        "label_km": "ធម្មតា / ធម្មជាតិ (Natural)",
+        "label_en": "Natural / Default",
+        "clone_prompt": "",
+        "design_prompt": "A clear, warm, natural adult speaking voice with steady natural pace",
+        "cfg": 2.0,
+        "steps": 10,
+    },
+    {
+        "id": "promo_ad",
+        "label_km": "ឃោសនា / លក់ដូរ (Promo)",
+        "label_en": "Commercial / Promo Ad",
+        "clone_prompt": "energetic commercial announcer, enthusiastic, bright upbeat tone, persuasive, slightly faster pace",
+        "design_prompt": "An energetic, enthusiastic commercial announcer with a bright, confident, upbeat and persuasive voice",
+        "cfg": 2.2,
+        "steps": 12,
+    },
+    {
+        "id": "male_host",
+        "label_km": "ពិធីករប្រុស (Male Host / MC)",
+        "label_en": "Male Host / MC",
+        "clone_prompt": "confident formal male broadcast host, warm deep resonant tone, authoritative, clear articulation",
+        "design_prompt": "A charismatic, confident adult male MC and TV host with a warm, deep, resonant, authoritative voice",
+        "cfg": 2.1,
+        "steps": 12,
+    },
+    {
+        "id": "female_host",
+        "label_km": "ពិធីការនីស្រី (Female Host / MC)",
+        "label_en": "Female Host / MC",
+        "clone_prompt": "elegant poised female broadcast host, bright warm polite tone, clear articulation",
+        "design_prompt": "An elegant, poised young adult female TV host and MC with a bright, warm, gentle, and welcoming voice",
+        "cfg": 2.1,
+        "steps": 12,
+    },
+    {
+        "id": "creator",
+        "label_km": "Creator (TikTok / Reels)",
+        "label_en": "Content Creator (Casual)",
+        "clone_prompt": "friendly casual social media content creator, expressive, lively, engaging, modern upbeat rhythm",
+        "design_prompt": "A young, expressive social media creator with a friendly, casual, lively, and engaging conversational tone",
+        "cfg": 2.0,
+        "steps": 10,
+    },
+    {
+        "id": "news_anchor",
+        "label_km": "អ្នកអានព័ត៌មាន (News Anchor)",
+        "label_en": "News Anchor / Formal",
+        "clone_prompt": "calm professional news anchor, serious, steady measured pace, crisp formal pronunciation",
+        "design_prompt": "A calm, composed professional news anchor with a steady, clear, objective, formal broadcast voice",
+        "cfg": 2.2,
+        "steps": 12,
+    },
+    {
+        "id": "storyteller",
+        "label_km": "និទានរឿង / អប់រំ (Storyteller)",
+        "label_en": "Storyteller / Warm Narration",
+        "clone_prompt": "warm gentle expressive storyteller, soothing calm pace, emotional narration",
+        "design_prompt": "A warm, gentle, expressive storyteller with a soothing, calm, emotional voice and measured pacing",
+        "cfg": 1.9,
+        "steps": 12,
+    },
+    {
+        "id": "excited_sports",
+        "label_km": "អត្ថាធិប្បាយក្លៀវក្លា (High Energy)",
+        "label_en": "High Energy / Commentator",
+        "clone_prompt": "very excited, passionate, high energy, fast dynamic pace, strong projection",
+        "design_prompt": "A passionate, high-energy commentator with an excited, dynamic, fast-paced voice",
+        "cfg": 2.3,
+        "steps": 10,
+    },
+    {
+        "id": "calm_soft",
+        "label_km": "សុភាព / ស្រទន់ (Calm & Soft)",
+        "label_en": "Calm & Gentle",
+        "clone_prompt": "soft, gentle, relaxed, calm soothing tone, slightly slower pace",
+        "design_prompt": "A soft-spoken, calm, gentle voice with a relaxed, soothing, and unhurried delivery",
+        "cfg": 1.8,
+        "steps": 12,
+    },
+]
 
 
 class VoxCpmInstallWorker(QThread):
@@ -222,6 +308,7 @@ class VoiceCloneWorker(QThread):
                     "reference_wav_path": it.reference_wav_path,
                     "prompt_wav_path": it.prompt_wav_path,
                     "prompt_text": it.prompt_text,
+                    "style_prompt": it.style_prompt,
                     "cfg_value": it.cfg_value,
                     "inference_timesteps": it.inference_timesteps,
                     "denoise": it.denoise,

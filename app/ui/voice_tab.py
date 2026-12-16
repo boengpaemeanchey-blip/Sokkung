@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.voice_cloner import (
+    VOICE_STYLE_PRESETS,
     VoiceCloneWorker,
     VoiceJobItem,
     VoxCpmInstallWorker,
@@ -116,6 +117,13 @@ class VoiceCloneTab(QWidget):
 
     def set_language(self, lang: str) -> None:
         self._lang = lang
+        if hasattr(self, "cmb_voice_style"):
+            key = "label_km" if lang == "km" else "label_en"
+            for i, preset in enumerate(VOICE_STYLE_PRESETS):
+                if i < self.cmb_voice_style.count():
+                    self.cmb_voice_style.setItemText(i, str(preset[key]))
+        if hasattr(self, "lbl_voice_style"):
+            self.lbl_voice_style.setText("Style សម្លេង:" if lang == "km" else "Voice Style:")
 
     def set_caption_text(self, text: str) -> None:
         if text.strip():
@@ -225,9 +233,25 @@ class VoiceCloneTab(QWidget):
         self.radio_clone = QRadioButton("Clone សម្លេងបង")
         self.radio_design = QRadioButton("បង្កើតសម្លេងថ្មី (Design)")
         self.radio_clone.setChecked(True)
+        self.radio_clone.toggled.connect(self._on_voice_style_changed)
         mode_row.addWidget(self.radio_clone)
         mode_row.addWidget(self.radio_design)
         glay.addLayout(mode_row)
+
+        # Speaking Style / Role Presets (Promo, Host, Creator, etc.)
+        style_row = QHBoxLayout()
+        self.lbl_voice_style = QLabel("Style សម្លេង:")
+        self.cmb_voice_style = QComboBox()
+        for preset in VOICE_STYLE_PRESETS:
+            self.cmb_voice_style.addItem(str(preset["label_km"]), preset)
+        self.cmb_voice_style.currentIndexChanged.connect(self._on_voice_style_changed)
+        style_row.addWidget(self.lbl_voice_style)
+        style_row.addWidget(self.cmb_voice_style, 1)
+        glay.addLayout(style_row)
+
+        self.txt_style_prompt = QLineEdit()
+        self.txt_style_prompt.setPlaceholderText("ពណ៌នា Style សម្លេង (ទុកទទេ = សម្លេងដើមធម្មតា)")
+        glay.addWidget(self.txt_style_prompt)
 
         txt_hdr = QHBoxLayout()
         txt_hdr.addWidget(QLabel("អត្ថបទដែលចង់ឱ្យនិយាយ (ខ្មែរ / English):"), 1)
@@ -479,14 +503,32 @@ class VoiceCloneTab(QWidget):
         self._player.play()
 
     # ------------------------------------------------------------------ Generation
+    def _on_voice_style_changed(self) -> None:
+        preset = self.cmb_voice_style.currentData()
+        if not isinstance(preset, dict):
+            return
+        is_clone = self.radio_clone.isChecked()
+        prompt_key = "clone_prompt" if is_clone else "design_prompt"
+        self.txt_style_prompt.setText(str(preset.get(prompt_key, "")))
+        self.spin_cfg.setValue(float(preset.get("cfg", 2.0)))
+        self.spin_steps.setValue(int(preset.get("steps", 10)))
+
     def current_voice_config(self) -> dict:
         use_clone = self.radio_clone.isChecked()
         ref = self._ref_wav_path if (use_clone and self._ref_wav_path) else ""
         ptxt = self.txt_prompt_text.text().strip() if use_clone else ""
+        style_p = self.txt_style_prompt.text().strip()
+        if style_p:
+            # Controllable cloning / voice design steers delivery via style_prompt
+            prompt_wav = ""
+            ptxt = ""
+        else:
+            prompt_wav = ref if (ref and ptxt) else ""
         return {
             "reference_wav_path": ref,
-            "prompt_wav_path": ref if (ref and ptxt) else "",
+            "prompt_wav_path": prompt_wav,
             "prompt_text": ptxt,
+            "style_prompt": style_p,
             "cfg_value": self.spin_cfg.value(),
             "inference_timesteps": self.spin_steps.value(),
             "vo_volume_pct": self.spin_vo_vol.value(),
@@ -511,6 +553,7 @@ class VoiceCloneTab(QWidget):
             reference_wav_path=cfg["reference_wav_path"],
             prompt_wav_path=cfg["prompt_wav_path"],
             prompt_text=cfg["prompt_text"],
+            style_prompt=cfg["style_prompt"],
             cfg_value=cfg["cfg_value"],
             inference_timesteps=cfg["inference_timesteps"],
         )

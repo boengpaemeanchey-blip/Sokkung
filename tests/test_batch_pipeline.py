@@ -370,6 +370,29 @@ def main() -> int:
         frame_img = QImage.fromData(extract_frame_png(rmulti[0][2], 1.0), "PNG")
         assert not frame_img.isNull()
 
+        # 9. Test Voice Style Presets UI in Clone & Design modes
+        print("Step 9: Testing VoiceCloneTab style presets...", flush=True)
+        from app.voice_cloner import VOICE_STYLE_PRESETS
+
+        win3 = MainWindow()
+        vt = win3.voice_tab
+        assert vt.cmb_voice_style.count() == len(VOICE_STYLE_PRESETS) >= 9
+        vt._ref_wav_path = str(vo_clean)
+        vt.radio_clone.setChecked(True)
+        vt.cmb_voice_style.setCurrentIndex(1)  # promo_ad
+        cfg_clone_promo = vt.current_voice_config()
+        assert cfg_clone_promo["reference_wav_path"] == str(vo_clean)
+        assert cfg_clone_promo["style_prompt"]
+        assert cfg_clone_promo["prompt_wav_path"] == ""
+
+        vt.radio_design.setChecked(True)
+        vt.cmb_voice_style.setCurrentIndex(3)  # female_host
+        cfg_design_host = vt.current_voice_config()
+        assert cfg_design_host["reference_wav_path"] == ""
+        assert "female" in cfg_design_host["style_prompt"].lower()
+        win3._enc_thread.wait(5000)
+        win3.close()
+
         print("ALL TESTS PASSED:", {
             "encoders": encoders,
             "fonts_loaded": font_count,
@@ -379,6 +402,7 @@ def main() -> int:
             "custom_dims": (mcust["width"], mcust["height"]),
             "voiceover_mixed": True,
             "multi_caption_positions": ys,
+            "voice_styles_count": len(VOICE_STYLE_PRESETS),
         })
     return 0
 

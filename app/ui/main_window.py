@@ -2359,6 +2359,7 @@ class MainWindow(QMainWindow):
                     reference_wav_path=cfg["reference_wav_path"],
                     prompt_wav_path=cfg["prompt_wav_path"],
                     prompt_text=cfg["prompt_text"],
+                    style_prompt=cfg.get("style_prompt", ""),
                     cfg_value=cfg["cfg_value"],
                     inference_timesteps=cfg["inference_timesteps"],
                     tag=str(idx),

@@ -1,6 +1,6 @@
 # ONC Caption Studio
 
-**ជំនាន់ទី1.0.4 by Sokkong-សុខគង់**
+**ជំនាន់ទី1.0.5 by Sokkong-សុខគង់**
 
 កម្មវិធីកាត់តវីដេអូ និងសរសេរ Caption លើវីដេអូម្ដងបានច្រើនវីដេអូ (Batch Video Editor & Captioner) សម្រាប់ Windows។
 

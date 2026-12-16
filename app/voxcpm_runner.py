@@ -62,6 +62,17 @@ def _generate_one(model, sample_rate: int, job: dict) -> str:
     ref_wav = str(job.get("reference_wav_path") or "").strip() or None
     prompt_wav = str(job.get("prompt_wav_path") or "").strip() or None
     prompt_text = str(job.get("prompt_text") or "").strip() or None
+    style_prompt = str(job.get("style_prompt") or "").strip().strip("()")
+
+    # Style control uses Controllable Cloning (reference_wav_path) or Voice Design,
+    # rather than verbatim continuation (prompt_wav_path + prompt_text).
+    if style_prompt:
+        if prompt_wav and not ref_wav:
+            ref_wav = prompt_wav
+        prompt_wav = None
+        prompt_text = None
+        if not text.startswith("("):
+            text = f"({style_prompt}){text}"
 
     # Ultimate cloning requires both prompt_wav and verbatim prompt_text;
     # otherwise fall back cleanly to zero-shot reference_wav_path.
