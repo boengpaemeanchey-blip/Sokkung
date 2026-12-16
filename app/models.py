@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +15,15 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".flv", ".w
 
 @dataclass
 class CaptionSegment:
-    """A single caption text entry, optionally bounded by start/end seconds."""
+    """A single caption text entry with optional timing, position, and style overrides."""
 
     text: str = "សូមសរសេរ Caption នៅទីនេះ"
     start_sec: float = 0.0
     end_sec: float = 0.0  # <= 0 means until end of video
     uid: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    x_pct: float | None = None
+    y_pct: float | None = None
+    style_overrides: dict[str, Any] = field(default_factory=dict)
 
     def is_full_duration(self) -> bool:
         """Return True if this caption spans from start_sec to the end of the video."""
@@ -32,6 +35,12 @@ class CaptionSegment:
             return False
         effective_end = total_duration if self.is_full_duration() else self.end_sec
         return self.start_sec <= t_sec <= effective_end
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CaptionSegment":
+        allowed = {"text", "start_sec", "end_sec", "uid", "x_pct", "y_pct", "style_overrides"}
+        clean = {k: v for k, v in data.items() if k in allowed}
+        return cls(**clean)
 
 
 @dataclass
@@ -154,7 +163,7 @@ class ProjectTemplate:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProjectTemplate":
-        shared = [CaptionSegment(**s) for s in data.get("shared_segments", [])] or [CaptionSegment()]
+        shared = [CaptionSegment.from_dict(s) for s in data.get("shared_segments", [])] or [CaptionSegment()]
         style = CaptionStyle(**data.get("style", {}))
         edit = VideoEditSettings(**data.get("edit", {}))
         export = ExportSettings(**data.get("export", {}))
@@ -381,3 +390,28 @@ def parse_srt_file(path: str | Path) -> list[CaptionSegment]:
         if text:
             segments.append(CaptionSegment(text=text, start_sec=start_sec, end_sec=end_sec))
     return segments
+
+
+def resolve_segment_style(base_style: CaptionStyle, seg: CaptionSegment) -> CaptionStyle:
+    """Return effective CaptionStyle for a CaptionSegment with its overrides and position."""
+    merged = replace(base_style)
+    if seg.style_overrides:
+        valid_fields = {k for k in asdict(base_style).keys()}
+        for k, v in seg.style_overrides.items():
+            if k in valid_fields and k not in ("x_pct", "y_pct"):
+                setattr(merged, k, v)
+    if seg.x_pct is not None:
+        merged.x_pct = float(seg.x_pct)
+    if seg.y_pct is not None:
+        merged.y_pct = float(seg.y_pct)
+    return merged
+
+
+def next_caption_y(segs: list[CaptionSegment], default_y: float = 80.0) -> float:
+    """Choose a non-overlapping vertical Y% when adding a new simultaneous caption box."""
+    used_y = [float(s.y_pct if s.y_pct is not None else default_y) for s in segs]
+    candidates = [18.0, 50.0, 82.0, 34.0, 66.0, 12.0, 88.0, 42.0, 58.0, 26.0, 74.0]
+    for cy in candidates:
+        if all(abs(cy - uy) >= 11.0 for uy in used_y):
+            return cy
+    return min(90.0, max(12.0, (used_y[-1] + 14.0) % 85.0))

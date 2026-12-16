@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QWidget
 
 from app.caption_renderer import render_caption_image
@@ -78,9 +78,10 @@ def _apply_color_grading_qimage(img: QImage, edit: VideoEditSettings) -> QImage:
 
 
 class VideoPreviewWidget(QWidget):
-    """Displays scaled video frame + aspect fit + watermark + draggable caption overlay."""
+    """Displays scaled video frame + aspect fit + watermark + multi-layer draggable captions."""
 
-    position_changed = Signal(float, float)  # x_pct, y_pct
+    position_changed = Signal(int, float, float)  # seg_idx, x_pct, y_pct
+    layer_selected = Signal(int)  # seg_idx
     edit_requested = Signal()
 
     def __init__(self, parent=None) -> None:
@@ -91,16 +92,14 @@ class VideoPreviewWidget(QWidget):
         self._frame_image: QImage | None = None
         self._src_w: int = 1080
         self._src_h: int = 1920
-        self._caption_text: str = ""
-        self._style: CaptionStyle = CaptionStyle()
+        self._layers: list[tuple[int, str, CaptionStyle]] = []
+        self._selected_idx: int = 0
         self._edit: VideoEditSettings = VideoEditSettings()
         self._export: ExportSettings = ExportSettings()
 
-        self._cached_cap_img: QImage | None = None
-        self._cached_cap_box: QRectF = QRectF()
-        self._cached_canvas_size: tuple[int, int] = (1080, 1920)
-        self._cached_cap_key: tuple | None = None
-        self._dirty_caption: bool = True
+        self._layer_cache: dict[tuple, tuple[QImage, QRectF]] = {}
+        self._rendered_layers: list[tuple[int, QImage, QRectF, CaptionStyle]] = []
+        self._layer_widget_boxes: list[tuple[int, QRectF, CaptionStyle]] = []
 
         self._cached_graded_frame: QImage | None = None
         self._cached_grade_key: tuple | None = None
@@ -110,6 +109,8 @@ class VideoPreviewWidget(QWidget):
 
         self._canvas_rect_widget: QRectF = QRectF()
         self._dragging: bool = False
+        self._drag_seg_idx: int = 0
+        self._drag_start_style_pos: tuple[float, float] = (50.0, 80.0)
         self._drag_offset_pct: tuple[float, float] = (0.0, 0.0)
         self._snap_x: bool = False
         self._snap_y: bool = False
@@ -130,15 +131,13 @@ class VideoPreviewWidget(QWidget):
 
     def set_state(
         self,
-        caption_text: str,
-        style: CaptionStyle,
+        layers: list[tuple[int, str, CaptionStyle]],
+        selected_idx: int,
         edit: VideoEditSettings,
         export: ExportSettings | None = None,
     ) -> None:
-        from dataclasses import asdict
-
-        self._caption_text = caption_text
-        self._style = style
+        self._layers = layers
+        self._selected_idx = selected_idx
         self._edit = edit
         if export is not None:
             self._export = export
@@ -148,21 +147,28 @@ class VideoPreviewWidget(QWidget):
                 self._watermark_img = QImage(edit.watermark_path)
             else:
                 self._watermark_img = None
-
-        cap_key = (caption_text, tuple(asdict(style).items()))
-        if cap_key != self._cached_cap_key:
-            self._cached_cap_key = cap_key
-            self._dirty_caption = True
         self.update()
 
-    def _ensure_caption_cache(self, out_w: int, out_h: int) -> None:
-        if not self._dirty_caption and self._cached_canvas_size == (out_w, out_h):
-            return
-        res = render_caption_image(self._caption_text, self._style, out_w, out_h)
-        self._cached_cap_img = res.image
-        self._cached_cap_box = res.box_rect
-        self._cached_canvas_size = (out_w, out_h)
-        self._dirty_caption = False
+    def _ensure_layers_rendered(self, out_w: int, out_h: int) -> None:
+        from dataclasses import asdict
+
+        rendered: list[tuple[int, QImage, QRectF, CaptionStyle]] = []
+        active_keys: set[tuple] = set()
+        for seg_idx, text, st in self._layers:
+            key = (text, out_w, out_h, tuple(asdict(st).items()))
+            active_keys.add(key)
+            if key not in self._layer_cache:
+                res = render_caption_image(text, st, out_w, out_h)
+                self._layer_cache[key] = (res.image, res.box_rect)
+            img, box = self._layer_cache[key]
+            rendered.append((seg_idx, img, box, st))
+
+        # Prune stale cache entries so memory stays small while scrubbing/typing
+        if len(self._layer_cache) > 48:
+            for k in list(self._layer_cache.keys()):
+                if k not in active_keys:
+                    del self._layer_cache[k]
+        self._rendered_layers = rendered
 
     def _get_processed_frame(self) -> QImage | None:
         if self._frame_image is None or self._frame_image.isNull():
@@ -302,25 +308,42 @@ class VideoPreviewWidget(QWidget):
         painter.setPen(QPen(QColor("#333b4f"), 1.5))
         painter.drawRect(self._canvas_rect_widget)
 
-        # Draw caption overlay at preview scale (pixel-accurate!)
-        self._ensure_caption_cache(out_w, out_h)
-        if self._cached_cap_img is not None and not self._cached_cap_img.isNull():
-            painter.drawImage(self._canvas_rect_widget, self._cached_cap_img)
+        # Draw all visible caption overlays at preview scale
+        self._ensure_layers_rendered(out_w, out_h)
+        sx = disp_w / out_w
+        sy = disp_h / out_h
+        self._layer_widget_boxes = []
+        show_badges = len(self._rendered_layers) > 1
+        badge_font = QFont(self.font().family(), 9)
+        badge_font.setBold(True)
 
-        # Draw interactive box outline while dragging or hovering
-        if not self._cached_cap_box.isEmpty():
-            sx = disp_w / out_w
-            sy = disp_h / out_h
-            widget_box = QRectF(
-                disp_x + self._cached_cap_box.x() * sx,
-                disp_y + self._cached_cap_box.y() * sy,
-                self._cached_cap_box.width() * sx,
-                self._cached_cap_box.height() * sy,
-            )
-            pen_col = QColor("#818cf8") if self._dragging else QColor(129, 140, 248, 95)
-            pen = QPen(pen_col, 1.5, Qt.PenStyle.DashLine)
-            painter.setPen(pen)
-            painter.drawRect(widget_box)
+        for seg_idx, img, box, st in self._rendered_layers:
+            if not img.isNull():
+                painter.drawImage(self._canvas_rect_widget, img)
+            if not box.isEmpty():
+                widget_box = QRectF(
+                    disp_x + box.x() * sx,
+                    disp_y + box.y() * sy,
+                    box.width() * sx,
+                    box.height() * sy,
+                )
+                self._layer_widget_boxes.append((seg_idx, widget_box, st))
+                is_active = seg_idx == self._selected_idx
+                if is_active:
+                    pen_col = QColor("#38bdf8") if self._dragging else QColor("#818cf8")
+                    pen_w = 1.8
+                else:
+                    pen_col = QColor(148, 163, 184, 95)
+                    pen_w = 1.1
+                painter.setPen(QPen(pen_col, pen_w, Qt.PenStyle.DashLine))
+                painter.drawRect(widget_box)
+
+                if show_badges:
+                    badge_rect = QRectF(widget_box.left(), max(disp_y + 2.0, widget_box.top() - 18.0), 26.0, 16.0)
+                    painter.fillRect(badge_rect, QColor("#2563eb" if is_active else "#334155"))
+                    painter.setPen(QColor("#ffffff"))
+                    painter.setFont(badge_font)
+                    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, f"#{seg_idx + 1}")
 
         # Draw center snap guides while dragging
         if self._dragging:
@@ -335,19 +358,44 @@ class VideoPreviewWidget(QWidget):
 
         painter.end()
 
+    def _active_layer_pos(self, seg_idx: int) -> tuple[float, float]:
+        for idx, _txt, st in self._layers:
+            if idx == seg_idx:
+                return st.x_pct, st.y_pct
+        return 50.0, 80.0
+
     def _widget_pos_to_pct(self, pos: QPointF) -> tuple[float, float]:
         r = self._canvas_rect_widget
         if r.width() <= 1 or r.height() <= 1:
-            return self._style.x_pct, self._style.y_pct
+            return self._drag_start_style_pos
         xp = ((pos.x() - r.x()) / r.width()) * 100.0
         yp = ((pos.y() - r.y()) / r.height()) * 100.0
         return max(5.0, min(95.0, xp)), max(5.0, min(95.0, yp))
 
+    def _hit_test_layer(self, pos: QPointF) -> tuple[int, CaptionStyle] | None:
+        for seg_idx, wbox, st in reversed(self._layer_widget_boxes):
+            if wbox.adjusted(-6.0, -18.0, 6.0, 6.0).contains(pos):
+                return seg_idx, st
+        return None
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._canvas_rect_widget.contains(event.position()):
+            hit = self._hit_test_layer(event.position())
+            if hit is not None:
+                seg_idx, st = hit
+                if seg_idx != self._selected_idx:
+                    self._selected_idx = seg_idx
+                    self.layer_selected.emit(seg_idx)
+                base_x, base_y = st.x_pct, st.y_pct
+            else:
+                seg_idx = self._selected_idx
+                base_x, base_y = self._active_layer_pos(seg_idx)
+
             self._dragging = True
+            self._drag_seg_idx = seg_idx
+            self._drag_start_style_pos = (base_x, base_y)
             xp, yp = self._widget_pos_to_pct(event.position())
-            self._drag_offset_pct = (self._style.x_pct - xp, self._style.y_pct - yp)
+            self._drag_offset_pct = (base_x - xp, base_y - yp)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self.update()
         super().mousePressEvent(event)
@@ -363,7 +411,7 @@ class VideoPreviewWidget(QWidget):
                 nx = 50.0
             if self._snap_y:
                 ny = 50.0
-            self.position_changed.emit(round(nx, 1), round(ny, 1))
+            self.position_changed.emit(self._drag_seg_idx, round(nx, 1), round(ny, 1))
         elif self._canvas_rect_widget.contains(event.position()):
             self.setCursor(Qt.CursorShape.OpenHandCursor)
         else:

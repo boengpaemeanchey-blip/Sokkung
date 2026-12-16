@@ -245,6 +245,8 @@ def main() -> int:
             check=True,
             capture_output=True,
         )
+        prev_local = os.environ.get("LOCALAPPDATA")
+        os.environ["LOCALAPPDATA"] = str(tmp_dir / "appdata_local")
         prof = save_voice_profile("__test_khmer_profile__", vo_raw, transcript="សួស្ដីបង")
         try:
             assert Path(prof.wav_path).is_file()
@@ -252,6 +254,10 @@ def main() -> int:
             assert any(p.name == "__test_khmer_profile__" for p in loaded)
         finally:
             delete_voice_profile(prof)
+            if prev_local is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = prev_local
 
         vo_clean = convert_to_clean_wav(vo_raw, tmp_dir / "vo_clean.wav")
         assert vo_clean.is_file()
@@ -289,6 +295,81 @@ def main() -> int:
             assert mvo["has_audio"] is True
             assert 2.7 <= mvo["duration"] <= 3.2, f"Expected ~3.0s duration, got {mvo}"
 
+        # 8. Test Multi-Caption (2+ simultaneous boxes with independent position & style)
+        print("Step 8: Testing Multi-Caption (2+ layers) UI & BatchExportWorker...", flush=True)
+        from PySide6.QtGui import QImage
+        from app.ffmpeg_utils import extract_frame_png
+        from app.models import ProjectTemplate, resolve_segment_style
+
+        win2 = MainWindow()
+        win2.shared_segments = [CaptionSegment(text="ចំណងជើងខាងលើ", start_sec=0.0, end_sec=0.0, x_pct=50.0, y_pct=18.0, style_overrides={"text_color": "#FFE135", "font_size": 60})]
+        win2._selected_segment_idx = 0
+        win2._refresh_segments_list()
+        win2._add_segment()
+        assert len(win2.shared_segments) == 2
+        win2.txt_caption.setPlainText("អក្សរកណ្តាល")
+        win2._add_segment()
+        assert len(win2.shared_segments) == 3
+        ys = [round(resolve_segment_style(win2.style, s).y_pct, 1) for s in win2.shared_segments]
+        assert len(set(ys)) == 3, f"Expected 3 distinct Y positions, got {ys}"
+        win2._enc_thread.wait(5000)
+        win2.close()
+
+        multi_dir = tmp_dir / "multi_cap"
+        cap1 = CaptionSegment(
+            text="ចំណងជើងទី ១ (លើ)",
+            start_sec=0.0,
+            end_sec=0.0,
+            x_pct=50.0,
+            y_pct=16.0,
+            style_overrides={"text_color": "#FFE135", "bg_enabled": True, "bg_color": "#111111"},
+        )
+        cap2 = CaptionSegment(
+            text="Caption ទី ២ (ក្រោម)",
+            start_sec=0.0,
+            end_sec=0.0,
+            x_pct=50.0,
+            y_pct=84.0,
+            style_overrides={"text_color": "#38BDF8", "bg_enabled": True, "bg_color": "#0F172A"},
+        )
+        # Verify round-trip ProjectTemplate serialization preserves overrides
+        tpl = ProjectTemplate(name="MultiTest", shared_segments=[cap1, cap2], style=style, edit=VideoEditSettings())
+        tpl_rt = ProjectTemplate.from_dict(tpl.to_dict())
+        assert len(tpl_rt.shared_segments) == 2
+        assert tpl_rt.shared_segments[1].y_pct == 84.0
+        assert tpl_rt.shared_segments[0].style_overrides.get("text_color") == "#FFE135"
+
+        item_multi = VideoItem(
+            path=str(v1),
+            width=m1["width"],
+            height=m1["height"],
+            duration=m1["duration"],
+            fps=m1["fps"],
+            has_audio=m1["has_audio"],
+            custom_segments=[cap1, cap2],
+        )
+        emulti = VideoEditSettings(aspect_ratio="9:16", fit_mode="solid_pad")
+        xmulti = ExportSettings(output_dir=str(multi_dir), encoder="libx264", quality="fast")
+        rmulti: list[tuple[int, bool, str]] = []
+        dmulti = {"done": False, "ok": 0, "err": 0}
+        w6 = BatchExportWorker(
+            items=[(0, item_multi)],
+            caption_mode="per_video",
+            shared_segments=[],
+            style=style,
+            edit=emulti,
+            export=xmulti,
+        )
+        w6.item_finished.connect(lambda r, ok, msg: rmulti.append((r, ok, msg)))
+        w6.batch_finished.connect(lambda ok, err, _c: dmulti.update({"done": True, "ok": ok, "err": err}))
+        w6.start()
+        while not dmulti["done"]:
+            QCoreApplication.processEvents()
+            w6.wait(50)
+        assert dmulti["ok"] == 1 and dmulti["err"] == 0, f"Multi-caption export failed: {rmulti}"
+        frame_img = QImage.fromData(extract_frame_png(rmulti[0][2], 1.0), "PNG")
+        assert not frame_img.isNull()
+
         print("ALL TESTS PASSED:", {
             "encoders": encoders,
             "fonts_loaded": font_count,
@@ -297,6 +378,7 @@ def main() -> int:
             "res720_dims": (m720["width"], m720["height"]),
             "custom_dims": (mcust["width"], mcust["height"]),
             "voiceover_mixed": True,
+            "multi_caption_positions": ys,
         })
     return 0
 

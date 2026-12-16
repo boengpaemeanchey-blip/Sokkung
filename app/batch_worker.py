@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -25,6 +26,7 @@ from app.models import (
     VideoItem,
     compute_cropped_dimensions,
     compute_output_dimensions,
+    resolve_segment_style,
 )
 
 
@@ -69,7 +71,7 @@ class BatchExportWorker(QThread):
         success_count = 0
         error_count = 0
         tmp_root = Path(tempfile.mkdtemp(prefix="onc_caption_"))
-        png_cache: dict[tuple[str, int, int], str] = {}
+        png_cache: dict[tuple[str, int, int, tuple], str] = {}
 
         try:
             self.status_message.emit("Detecting encoder...")
@@ -104,9 +106,10 @@ class BatchExportWorker(QThread):
                         cleaned = seg.text.strip()
                         if not cleaned:
                             continue
-                        cache_key = (cleaned, out_w, out_h)
+                        seg_style = resolve_segment_style(self.style, seg)
+                        cache_key = (cleaned, out_w, out_h, tuple(asdict(seg_style).items()))
                         if cache_key not in png_cache:
-                            rendered = render_caption_image(cleaned, self.style, out_w, out_h)
+                            rendered = render_caption_image(cleaned, seg_style, out_w, out_h)
                             png_file = tmp_root / f"cap_{uuid.uuid4().hex[:10]}.png"
                             rendered.image.save(str(png_file), "PNG")
                             png_cache[cache_key] = str(png_file)

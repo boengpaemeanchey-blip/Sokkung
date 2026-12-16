@@ -6,6 +6,7 @@ import copy
 import os
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, QThread, QUrl, Signal
@@ -75,7 +76,9 @@ from app.models import (
     compute_cropped_dimensions,
     compute_output_dimensions,
     format_time_mmss,
+    next_caption_y,
     parse_srt_file,
+    resolve_segment_style,
 )
 from app.settings_manager import AppSettings, load_app_settings, save_app_settings
 from app.ui.preview_widget import VideoPreviewWidget
@@ -431,6 +434,7 @@ class MainWindow(QMainWindow):
 
         self.preview_widget = VideoPreviewWidget()
         self.preview_widget.position_changed.connect(self._on_preview_dragged)
+        self.preview_widget.layer_selected.connect(self._on_preview_layer_selected)
         self.preview_widget.edit_requested.connect(self._focus_caption_editor)
         center_lay.addWidget(self.preview_widget, 1)
 
@@ -466,7 +470,7 @@ class MainWindow(QMainWindow):
         scrub_row.addWidget(self.lbl_time_max)
         center_lay.addLayout(scrub_row)
 
-        # Quick Position Snaps
+        # Quick Position Snaps & Multi-Caption Quick Add
         snap_row = QHBoxLayout()
         for label, xp, yp in [
             ("Top", None, 15.0),
@@ -480,6 +484,10 @@ class MainWindow(QMainWindow):
             b.setObjectName("PresetBtn")
             b.clicked.connect(lambda _=False, x=xp, y=yp: self._quick_snap_pos(x, y))
             snap_row.addWidget(b)
+        self.btn_preview_add_cap = QPushButton("+ ថែម Caption (2+)")
+        self.btn_preview_add_cap.setObjectName("InfoBtn")
+        self.btn_preview_add_cap.clicked.connect(self._quick_add_caption_from_preview)
+        snap_row.addWidget(self.btn_preview_add_cap)
         center_lay.addLayout(snap_row)
 
         splitter.addWidget(center_card)
@@ -758,6 +766,11 @@ class MainWindow(QMainWindow):
         self.spin_max_w.valueChanged.connect(self._on_style_changed)
         self.lbl_max_w = QLabel()
         slay.addRow(self.lbl_max_w, self.spin_max_w)
+
+        self.btn_apply_style_all = QPushButton()
+        self.btn_apply_style_all.setObjectName("TealSoftBtn")
+        self.btn_apply_style_all.clicked.connect(self._apply_current_style_to_all_segments)
+        slay.addRow("", self.btn_apply_style_all)
 
         lay.addWidget(grp_style)
         lay.addStretch()
@@ -1322,7 +1335,9 @@ class MainWindow(QMainWindow):
         self.btn_fill_filename.setText(tr(L, "btn_fill_from_filename"))
         self.lbl_segments.setText(tr(L, "segments_label"))
         self.btn_add_seg.setText(tr(L, "btn_add_seg"))
+        self.btn_preview_add_cap.setText(tr(L, "btn_add_seg"))
         self.btn_del_seg.setText(tr(L, "btn_del_seg"))
+        self.btn_apply_style_all.setText(tr(L, "btn_apply_style_all"))
         self.lbl_start_sec.setText(tr(L, "start_sec"))
         self.lbl_end_sec.setText(tr(L, "end_sec"))
         self.lbl_cap_text.setText(tr(L, "caption_text_label"))
@@ -1751,14 +1766,24 @@ class MainWindow(QMainWindow):
             self.shared_segments.append(CaptionSegment())
         return self.shared_segments
 
+    def _current_segment(self) -> tuple[list[CaptionSegment], int, CaptionSegment]:
+        segs = self._active_segments()
+        idx = max(0, min(self._selected_segment_idx, len(segs) - 1))
+        self._selected_segment_idx = idx
+        return segs, idx, segs[idx]
+
+    def _format_segment_row(self, idx: int, seg: CaptionSegment) -> str:
+        end_lbl = "End" if seg.is_full_duration() else f"{seg.end_sec:.1f}s"
+        eff_y = seg.y_pct if seg.y_pct is not None else self.style.y_pct
+        first_line = seg.text.replace("\n", " ")[:22] or "(empty)"
+        return f"#{idx + 1} [{seg.start_sec:.1f}s->{end_lbl} | Y:{eff_y:.0f}%] {first_line}"
+
     def _refresh_segments_list(self) -> None:
         segs = self._active_segments()
         self._updating_ui = True
         self.list_segments.clear()
         for i, s in enumerate(segs):
-            end_lbl = "End" if s.is_full_duration() else f"{s.end_sec:.1f}s"
-            first_line = s.text.replace("\n", " ")[:24] or "(empty)"
-            self.list_segments.addItem(f"#{i+1} [{s.start_sec:.1f}s -> {end_lbl}]  {first_line}")
+            self.list_segments.addItem(self._format_segment_row(i, s))
         idx = max(0, min(self._selected_segment_idx, len(segs) - 1))
         self._selected_segment_idx = idx
         self.list_segments.setCurrentRow(idx)
@@ -1768,6 +1793,38 @@ class MainWindow(QMainWindow):
         self.spin_seg_end.setValue(seg.end_sec)
         self.txt_caption.setPlainText(seg.text)
         self._updating_ui = False
+        self._sync_style_ui_from_segment()
+
+    def _sync_style_ui_from_segment(self) -> None:
+        _segs, _idx, seg = self._current_segment()
+        eff = resolve_segment_style(self.style, seg)
+        was_updating = self._updating_ui
+        self._updating_ui = True
+        if self.cmb_font.findText(eff.font_family) >= 0:
+            self.cmb_font.setCurrentText(eff.font_family)
+        self.spin_font_size.setValue(eff.font_size)
+        self.chk_bold.setChecked(eff.bold)
+        self.chk_italic.setChecked(eff.italic)
+        self.btn_text_color.set_color(eff.text_color)
+
+        self.chk_outline.setChecked(eff.outline_enabled)
+        self.btn_outline_color.set_color(eff.outline_color)
+        self.spin_outline_w.setValue(eff.outline_width)
+
+        self.chk_shadow.setChecked(eff.shadow_enabled)
+        self.btn_shadow_color.set_color(eff.shadow_color)
+        self.spin_shadow_op.setValue(eff.shadow_opacity)
+
+        self.chk_bg.setChecked(eff.bg_enabled)
+        self.btn_bg_color.set_color(eff.bg_color)
+        self.spin_bg_op.setValue(eff.bg_opacity)
+        self.spin_bg_radius.setValue(eff.bg_radius)
+
+        self.cmb_align.setCurrentText(eff.align)
+        self.spin_x_pct.setValue(eff.x_pct)
+        self.spin_y_pct.setValue(eff.y_pct)
+        self.spin_max_w.setValue(eff.max_width_pct)
+        self._updating_ui = was_updating
 
     def _focus_caption_editor(self) -> None:
         self.tabs.setCurrentIndex(0)
@@ -1798,36 +1855,49 @@ class MainWindow(QMainWindow):
         self.spin_seg_end.setValue(seg.end_sec)
         self.txt_caption.setPlainText(seg.text)
         self._updating_ui = False
+        self._sync_style_ui_from_segment()
         self._sync_player_audio_speed()
         self._refresh_preview()
 
     def _on_segment_edited(self) -> None:
         if self._updating_ui:
             return
-        segs = self._active_segments()
-        idx = max(0, min(self._selected_segment_idx, len(segs) - 1))
-        seg = segs[idx]
+        segs, idx, seg = self._current_segment()
         seg.start_sec = self.spin_seg_start.value()
         seg.end_sec = self.spin_seg_end.value()
         seg.text = self.txt_caption.toPlainText()
 
-        # Update list item label without triggering row change
-        end_lbl = "End" if seg.is_full_duration() else f"{seg.end_sec:.1f}s"
-        first_line = seg.text.replace("\n", " ")[:24] or "(empty)"
         item = self.list_segments.item(idx)
         if item:
-            item.setText(f"#{idx+1} [{seg.start_sec:.1f}s -> {end_lbl}]  {first_line}")
+            item.setText(self._format_segment_row(idx, seg))
         if self.caption_mode == "per_video" and 0 <= self._selected_video_row < len(self.videos):
             self._update_queue_row_label(self._selected_video_row)
         self._refresh_preview()
 
     def _add_segment(self) -> None:
         segs = self._active_segments()
-        last_end = segs[-1].end_sec if segs and segs[-1].end_sec > 0 else 3.0
-        segs.append(CaptionSegment(text="ឃ្លាថ្មី", start_sec=last_end, end_sec=last_end + 3.0))
+        # Preserve existing Caption #1's position before adding Caption #2, #3...
+        if segs and segs[0].x_pct is None and segs[0].y_pct is None:
+            segs[0].x_pct = self.style.x_pct
+            segs[0].y_pct = self.style.y_pct
+        ny = next_caption_y(segs, self.style.y_pct)
+        new_num = len(segs) + 1
+        segs.append(
+            CaptionSegment(
+                text=f"Caption {new_num}",
+                start_sec=0.0,
+                end_sec=0.0,
+                x_pct=50.0,
+                y_pct=ny,
+            )
+        )
         self._selected_segment_idx = len(segs) - 1
         self._refresh_segments_list()
         self._refresh_preview()
+
+    def _quick_add_caption_from_preview(self) -> None:
+        self._add_segment()
+        self._focus_caption_editor()
 
     def _delete_segment(self) -> None:
         segs = self._active_segments()
@@ -1897,41 +1967,35 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Style & Video State Sync
     def _apply_style_preset(self, name: str) -> None:
         preset = STYLE_PRESETS.get(name, {})
-        for k, v in preset.items():
-            if hasattr(self.style, k):
-                setattr(self.style, k, v)
-        self._sync_ui_from_state()
+        segs, _idx, seg = self._current_segment()
+        if len(segs) <= 1 and not seg.style_overrides:
+            for k, v in preset.items():
+                if hasattr(self.style, k):
+                    setattr(self.style, k, v)
+        else:
+            for k, v in preset.items():
+                if hasattr(self.style, k) and k not in ("x_pct", "y_pct"):
+                    seg.style_overrides[k] = v
+        self._sync_style_ui_from_segment()
         self._refresh_preview()
+
+    def _apply_current_style_to_all_segments(self) -> None:
+        segs, _idx, seg = self._current_segment()
+        eff = resolve_segment_style(self.style, seg)
+        for k, v in asdict(eff).items():
+            if k not in ("x_pct", "y_pct") and hasattr(self.style, k):
+                setattr(self.style, k, v)
+        for s in segs:
+            s.style_overrides.clear()
+        self._sync_style_ui_from_segment()
+        self._refresh_preview()
+        self.lbl_status.setText("បានអនុវត្តម៉ូដអក្សរទៅគ្រប់ Caption ទាំងអស់!" if self.lang == "km" else "Applied style to all captions.")
 
     def _sync_ui_from_state(self) -> None:
         self._updating_ui = True
         self.radio_shared.setChecked(self.caption_mode == "shared")
         self.radio_per_video.setChecked(self.caption_mode == "per_video")
-
-        if self.cmb_font.findText(self.style.font_family) >= 0:
-            self.cmb_font.setCurrentText(self.style.font_family)
-        self.spin_font_size.setValue(self.style.font_size)
-        self.chk_bold.setChecked(self.style.bold)
-        self.chk_italic.setChecked(self.style.italic)
-        self.btn_text_color.set_color(self.style.text_color)
-
-        self.chk_outline.setChecked(self.style.outline_enabled)
-        self.btn_outline_color.set_color(self.style.outline_color)
-        self.spin_outline_w.setValue(self.style.outline_width)
-
-        self.chk_shadow.setChecked(self.style.shadow_enabled)
-        self.btn_shadow_color.set_color(self.style.shadow_color)
-        self.spin_shadow_op.setValue(self.style.shadow_opacity)
-
-        self.chk_bg.setChecked(self.style.bg_enabled)
-        self.btn_bg_color.set_color(self.style.bg_color)
-        self.spin_bg_op.setValue(self.style.bg_opacity)
-        self.spin_bg_radius.setValue(self.style.bg_radius)
-
-        self.cmb_align.setCurrentText(self.style.align)
-        self.spin_x_pct.setValue(self.style.x_pct)
-        self.spin_y_pct.setValue(self.style.y_pct)
-        self.spin_max_w.setValue(self.style.max_width_pct)
+        self._sync_style_ui_from_segment()
 
         # Video Edit
         idx_asp = self.cmb_aspect.findData(self.edit.aspect_ratio)
@@ -1990,29 +2054,45 @@ class MainWindow(QMainWindow):
     def _on_style_changed(self) -> None:
         if self._updating_ui:
             return
-        self.style.font_family = self.cmb_font.currentText() or self.style.font_family
-        self.style.font_size = self.spin_font_size.value()
-        self.style.bold = self.chk_bold.isChecked()
-        self.style.italic = self.chk_italic.isChecked()
-        self.style.text_color = self.btn_text_color.color()
+        vals = {
+            "font_family": self.cmb_font.currentText() or self.style.font_family,
+            "font_size": self.spin_font_size.value(),
+            "bold": self.chk_bold.isChecked(),
+            "italic": self.chk_italic.isChecked(),
+            "text_color": self.btn_text_color.color(),
+            "outline_enabled": self.chk_outline.isChecked(),
+            "outline_color": self.btn_outline_color.color(),
+            "outline_width": self.spin_outline_w.value(),
+            "shadow_enabled": self.chk_shadow.isChecked(),
+            "shadow_color": self.btn_shadow_color.color(),
+            "shadow_opacity": self.spin_shadow_op.value(),
+            "bg_enabled": self.chk_bg.isChecked(),
+            "bg_color": self.btn_bg_color.color(),
+            "bg_opacity": self.spin_bg_op.value(),
+            "bg_radius": self.spin_bg_radius.value(),
+            "align": self.cmb_align.currentText(),
+            "max_width_pct": self.spin_max_w.value(),
+        }
+        xp = self.spin_x_pct.value()
+        yp = self.spin_y_pct.value()
 
-        self.style.outline_enabled = self.chk_outline.isChecked()
-        self.style.outline_color = self.btn_outline_color.color()
-        self.style.outline_width = self.spin_outline_w.value()
+        segs, idx, seg = self._current_segment()
+        if len(segs) <= 1:
+            for k, v in vals.items():
+                setattr(self.style, k, v)
+            self.style.x_pct = xp
+            self.style.y_pct = yp
+            seg.x_pct = None
+            seg.y_pct = None
+            seg.style_overrides.clear()
+        else:
+            seg.x_pct = xp
+            seg.y_pct = yp
+            seg.style_overrides = {k: v for k, v in vals.items() if getattr(self.style, k) != v}
 
-        self.style.shadow_enabled = self.chk_shadow.isChecked()
-        self.style.shadow_color = self.btn_shadow_color.color()
-        self.style.shadow_opacity = self.spin_shadow_op.value()
-
-        self.style.bg_enabled = self.chk_bg.isChecked()
-        self.style.bg_color = self.btn_bg_color.color()
-        self.style.bg_opacity = self.spin_bg_op.value()
-        self.style.bg_radius = self.spin_bg_radius.value()
-
-        self.style.align = self.cmb_align.currentText()
-        self.style.x_pct = self.spin_x_pct.value()
-        self.style.y_pct = self.spin_y_pct.value()
-        self.style.max_width_pct = self.spin_max_w.value()
+        row_item = self.list_segments.item(idx)
+        if row_item:
+            row_item.setText(self._format_segment_row(idx, seg))
         self._refresh_preview()
 
     def _update_color_value_labels(self) -> None:
@@ -2131,25 +2211,60 @@ class MainWindow(QMainWindow):
         self._sync_player_audio_speed()
         self._refresh_preview()
 
-    def _on_preview_dragged(self, x_pct: float, y_pct: float) -> None:
-        self.style.x_pct = x_pct
-        self.style.y_pct = y_pct
+    def _on_preview_layer_selected(self, seg_idx: int) -> None:
+        segs = self._active_segments()
+        if not (0 <= seg_idx < len(segs)):
+            return
+        self._selected_segment_idx = seg_idx
+        self.list_segments.setCurrentRow(seg_idx)
+
+    def _on_preview_dragged(self, seg_idx: int, x_pct: float, y_pct: float) -> None:
+        segs = self._active_segments()
+        if not (0 <= seg_idx < len(segs)):
+            return
+        self._selected_segment_idx = seg_idx
+        seg = segs[seg_idx]
+        if len(segs) <= 1:
+            self.style.x_pct = x_pct
+            self.style.y_pct = y_pct
+        else:
+            seg.x_pct = x_pct
+            seg.y_pct = y_pct
+
         self._updating_ui = True
         self.spin_x_pct.setValue(x_pct)
         self.spin_y_pct.setValue(y_pct)
+        self.list_segments.setCurrentRow(seg_idx)
+        row_item = self.list_segments.item(seg_idx)
+        if row_item:
+            row_item.setText(self._format_segment_row(seg_idx, seg))
         self._updating_ui = False
-        self._sync_player_audio_speed()
         self._refresh_preview()
 
     def _quick_snap_pos(self, xp: float | None, yp: float | None) -> None:
-        if xp is not None:
-            self.style.x_pct = xp
-        if yp is not None:
-            self.style.y_pct = yp
-        self._sync_ui_from_state()
+        segs, idx, seg = self._current_segment()
+        if len(segs) <= 1:
+            if xp is not None:
+                self.style.x_pct = xp
+            if yp is not None:
+                self.style.y_pct = yp
+        else:
+            if xp is not None:
+                seg.x_pct = xp
+            elif seg.x_pct is None:
+                seg.x_pct = self.style.x_pct
+            if yp is not None:
+                seg.y_pct = yp
+            elif seg.y_pct is None:
+                seg.y_pct = self.style.y_pct
+        row_item = self.list_segments.item(idx)
+        if row_item:
+            row_item.setText(self._format_segment_row(idx, seg))
+        self._sync_style_ui_from_segment()
+        self._refresh_preview()
 
     def _refresh_preview(self) -> None:
-        segs = self._active_segments()
+        segs, active_idx, active_seg = self._current_segment()
         t_cur = self._current_scrub_seconds()
         total_dur = 9999.0
         src_w, src_h = 1080, 1920
@@ -2171,16 +2286,20 @@ class MainWindow(QMainWindow):
         self.lbl_crop_dims.setText(f"ក្រោយ Crop: {cropped_w} × {cropped_h} px" if self.lang == "km" else f"After Crop: {cropped_w} × {cropped_h} px")
         self.lbl_export_dims.setText(f"ទំហំនាំចេញ: {out_w} × {out_h} px" if self.lang == "km" else f"Export Size: {out_w} × {out_h} px")
 
-        # Show visible timed segments at scrubbed timestamp, or currently selected segment
-        visible = [s.text for s in segs if s.is_visible_at(t_cur, total_dur)]
-        if visible:
-            display_text = "\n".join(visible)
-        elif 0 <= self._selected_segment_idx < len(segs):
-            display_text = segs[self._selected_segment_idx].text
-        else:
-            display_text = ""
+        # Show all visible caption layers at scrubbed timestamp; when paused also preview active box
+        layers: list[tuple[int, str, CaptionStyle]] = []
+        included_active = False
+        for i, s in enumerate(segs):
+            if s.is_visible_at(t_cur, total_dur):
+                layers.append((i, s.text, resolve_segment_style(self.style, s)))
+                if i == active_idx:
+                    included_active = True
 
-        self.preview_widget.set_state(display_text, self.style, self.edit, self.export)
+        is_playing = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if not is_playing and not included_active and active_seg.text.strip():
+            layers.append((active_idx, active_seg.text, resolve_segment_style(self.style, active_seg)))
+
+        self.preview_widget.set_state(layers, active_idx, self.edit, self.export)
 
     # ------------------------------------------------------------------ File Pickers & Templates
     def _browse_watermark(self) -> None:
