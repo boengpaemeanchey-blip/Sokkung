@@ -14,6 +14,7 @@ a = Analysis(
         ('fonts', 'fonts'),
         ('assets', 'assets'),
         ('app/voxcpm_runner.py', 'app'),
+        ('app/asr_runner.py', 'app'),
     ],
     hiddenimports=[],
     hookspath=[],

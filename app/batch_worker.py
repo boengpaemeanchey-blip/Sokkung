@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import tempfile
 import uuid
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from app.caption_animation import AnimatedTrack, has_motion
 from app.caption_renderer import render_caption_image
 from app.ffmpeg_utils import (
     OverlayAsset,
@@ -48,8 +50,10 @@ class BatchExportWorker(QThread):
         edit: VideoEditSettings,
         export: ExportSettings,
         parent=None,
+        hook_segments: list[CaptionSegment] | None = None,
     ) -> None:
         super().__init__(parent)
+        self.hook_segments = list(hook_segments or [])
         self.items = items
         self.caption_mode = caption_mode
         self.shared_segments = shared_segments
@@ -102,11 +106,16 @@ class BatchExportWorker(QThread):
                         segments = self.shared_segments
 
                     overlays: list[OverlayAsset] = []
-                    for seg in segments:
+                    animated: list[tuple[CaptionSegment, CaptionStyle]] = []
+                    # Hooks are drawn last so they sit on top of the captions.
+                    for seg in list(segments) + self.hook_segments:
                         cleaned = seg.text.strip()
                         if not cleaned:
                             continue
                         seg_style = resolve_segment_style(self.style, seg)
+                        if has_motion(seg_style):
+                            animated.append((seg, seg_style))
+                            continue
                         cache_key = (cleaned, out_w, out_h, tuple(asdict(seg_style).items()))
                         if cache_key not in png_cache:
                             rendered = render_caption_image(cleaned, seg_style, out_w, out_h)
@@ -122,6 +131,9 @@ class BatchExportWorker(QThread):
                         )
 
                     out_path = build_output_path(item, self.export)
+                    anim_fps = None
+                    if animated:
+                        anim_fps = 60.0 if self.export.fps_mode == "60" else 30.0
                     cmd, expected_dur = build_ffmpeg_command(
                         item=item,
                         overlays=overlays,
@@ -129,13 +141,27 @@ class BatchExportWorker(QThread):
                         export=self.export,
                         resolved_encoder=resolved_encoder,
                         out_path=out_path,
+                        anim_fps=anim_fps,
                     )
+
+                    feeder = None
+                    if animated:
+                        total = expected_dur if expected_dur > 0 else 3600.0
+                        track = AnimatedTrack(animated, out_w, out_h, total, anim_fps)
+                        n_frames = int(math.ceil(total * anim_fps)) + 2
+
+                        def feeder(write, track=track, n_frames=n_frames, fps=anim_fps):
+                            for n in range(n_frames):
+                                if self._cancel_requested:
+                                    return
+                                write(track.frame_bytes(n / fps))
 
                     run_ffmpeg_with_progress(
                         cmd=cmd,
                         expected_duration=expected_dur,
                         on_progress=lambda pct, r=row_idx: self.item_progress.emit(r, pct),
                         is_cancelled=lambda: self._cancel_requested,
+                        stdin_feeder=feeder,
                     )
                     success_count += 1
                     self.item_finished.emit(row_idx, True, str(out_path))

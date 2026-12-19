@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -280,8 +281,13 @@ def build_ffmpeg_command(
     export: ExportSettings,
     resolved_encoder: str,
     out_path: Path,
+    anim_fps: float | None = None,
 ) -> tuple[list[str], float]:
-    """Construct complete FFmpeg command and expected output duration in seconds."""
+    """Construct complete FFmpeg command and expected output duration in seconds.
+
+    With anim_fps set, FFmpeg also reads animated captions as raw premultiplied
+    BGRA frames of the output size from stdin (see caption_animation.AnimatedTrack).
+    """
     cropped_w, cropped_h = compute_cropped_dimensions(item.width, item.height, edit)
     out_w, out_h = compute_output_dimensions(
         cropped_w,
@@ -303,10 +309,12 @@ def build_ffmpeg_command(
     # Input 0: main video
     if trim_start > 0:
         cmd += ["-ss", f"{trim_start:.3f}"]
-    cmd += ["-i", item.path]
     if src_dur > 0 and (trim_start > 0 or trim_end_cut > 0):
-        # Limit input duration before speed change
+        # Input option (must come before -i): read only the kept part of the
+        # source, before the speed change. After -i it would instead cap the
+        # output length, which ignored "trim end" and mis-cut sped-up videos.
         cmd += ["-t", f"{src_dur:.3f}"]
+    cmd += ["-i", item.path]
 
     input_idx = 1
     overlay_inputs: list[tuple[int, OverlayAsset]] = []
@@ -332,6 +340,13 @@ def build_ffmpeg_command(
     if vo_path and Path(vo_path).is_file():
         cmd += ["-i", vo_path]
         vo_idx = input_idx
+        input_idx += 1
+
+    anim_idx: int | None = None
+    if anim_fps:
+        cmd += ["-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{out_w}x{out_h}",
+                "-framerate", f"{anim_fps:g}", "-i", "pipe:0"]
+        anim_idx = input_idx
         input_idx += 1
 
     filters: list[str] = []
@@ -439,10 +454,19 @@ def build_ffmpeg_command(
         filters.append(f"[{v_label}][{in_idx}:v]overlay=0:0:format=auto{enable_expr}[{next_label}]")
         v_label = next_label
 
+    if anim_idx is not None:
+        filters.append(f"[{anim_idx}:v]setpts=PTS-STARTPTS[v_anim_src]")
+        filters.append(f"[{v_label}][v_anim_src]overlay=0:0:format=auto:alpha=premultiplied:eof_action=pass[v_anim]")
+        v_label = "v_anim"
+
     filters.append(f"[{v_label}]format=yuv420p[v_out]")
 
     # Audio graph (original video audio + optional voiceover + optional BGM)
     audio_map: list[str] = []
+    # Looped BGM and apad-ed voiceover are endless streams. Relying on "-shortest"
+    # to stop them fails on some FFmpeg builds ("Error while filtering: No space
+    # left on device", exit 228), so cap the output at the known duration instead.
+    end_at_video = ["-t", f"{expected_out_dur:.3f}"] if expected_out_dur > 0 else ["-shortest"]
     vol = max(0.0, edit.volume_pct / 100.0)
     use_orig_audio = item.has_audio and vol > 0.0
 
@@ -475,7 +499,7 @@ def build_ffmpeg_command(
         )
         audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k"]
         if not use_orig_audio:
-            audio_map.append("-shortest")
+            audio_map += end_at_video
     elif len(mix_labels) == 1:
         lbl = mix_labels[0]
         if lbl == "[a_orig]" and abs(speed - 1.0) <= 0.01 and abs(vol - 1.0) <= 0.01:
@@ -484,7 +508,7 @@ def build_ffmpeg_command(
         else:
             audio_map = ["-map", lbl, "-c:a", "aac", "-b:a", "192k"]
             if lbl in ("[a_bgm]", "[a_vo]"):
-                audio_map.append("-shortest")
+                audio_map += end_at_video
     else:
         audio_map = ["-an"]
 
@@ -500,11 +524,17 @@ def run_ffmpeg_with_progress(
     expected_duration: float,
     on_progress: Callable[[int], None],
     is_cancelled: Callable[[], bool],
+    stdin_feeder: Callable[[Callable[[bytes], None]], None] | None = None,
 ) -> None:
-    """Execute FFmpeg command and report 0..100 progress via pipe:1 output."""
+    """Execute FFmpeg command and report 0..100 progress via pipe:1 output.
+
+    stdin_feeder, if given, runs on a helper thread and is handed a write
+    function that sends bytes to FFmpeg's stdin (closed when it returns).
+    """
     with tempfile.TemporaryFile(mode="w+b") as err_file:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.PIPE if stdin_feeder else None,
             stdout=subprocess.PIPE,
             stderr=err_file,
             text=True,
@@ -513,6 +543,27 @@ def run_ffmpeg_with_progress(
             bufsize=1,
             **_subprocess_kwargs(),
         )
+
+        feeder_errors: list[BaseException] = []
+        feeder_thread: threading.Thread | None = None
+        if stdin_feeder is not None:
+            raw_in = proc.stdin.buffer  # binary side of the text-mode pipe
+
+            def _feed() -> None:
+                try:
+                    stdin_feeder(raw_in.write)
+                except (BrokenPipeError, OSError, ValueError):
+                    pass  # FFmpeg stopped reading (finished, failed or cancelled)
+                except BaseException as exc:  # noqa: BLE001 - reported after FFmpeg exits
+                    feeder_errors.append(exc)
+                finally:
+                    try:
+                        raw_in.close()
+                    except OSError:
+                        pass
+
+            feeder_thread = threading.Thread(target=_feed, daemon=True)
+            feeder_thread.start()
 
         last_pct = 0
         try:
@@ -540,8 +591,12 @@ def run_ffmpeg_with_progress(
                     on_progress(100)
 
             ret = proc.wait()
+            if feeder_thread is not None:
+                feeder_thread.join(timeout=10)
             if is_cancelled():
                 raise InterruptedError("Cancelled by user.")
+            if feeder_errors:
+                raise RuntimeError(f"Caption animation failed: {feeder_errors[0]}")
             if ret != 0:
                 err_file.seek(0)
                 err_tail = err_file.read().decode("utf-8", errors="replace")[-1500:]

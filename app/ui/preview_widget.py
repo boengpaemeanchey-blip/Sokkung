@@ -8,6 +8,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QWidget
 
+from app.safe_zones import applies_to as safe_applies_to, is_inside as safe_is_inside, safe_rect
+from app.caption_animation import AnimatedCaption, has_motion
 from app.caption_renderer import render_caption_image
 from app.models import (
     CaptionStyle,
@@ -77,6 +79,10 @@ def _apply_color_grading_qimage(img: QImage, edit: VideoEditSettings) -> QImage:
     return rgba
 
 
+# Layer indices at or above this belong to hook banners, not caption segments.
+HOOK_LAYER_BASE = 1000
+
+
 class VideoPreviewWidget(QWidget):
     """Displays scaled video frame + aspect fit + watermark + multi-layer draggable captions."""
 
@@ -98,7 +104,12 @@ class VideoPreviewWidget(QWidget):
         self._export: ExportSettings = ExportSettings()
 
         self._layer_cache: dict[tuple, tuple[QImage, QRectF]] = {}
-        self._rendered_layers: list[tuple[int, QImage, QRectF, CaptionStyle]] = []
+        self._anim_cache: dict[tuple, AnimatedCaption] = {}
+        # (seg_idx, cache_key, box, style, (animator, t, dur) | None)
+        self._rendered_layers: list[tuple] = []
+        # Static caption images pre-scaled to the on-screen size, so playback
+        # does not rescale full-resolution layers on every frame.
+        self._scaled_cache: dict[tuple, QImage] = {}
         self._layer_widget_boxes: list[tuple[int, QRectF, CaptionStyle]] = []
 
         self._cached_graded_frame: QImage | None = None
@@ -114,12 +125,15 @@ class VideoPreviewWidget(QWidget):
         self._drag_offset_pct: tuple[float, float] = (0.0, 0.0)
         self._snap_x: bool = False
         self._snap_y: bool = False
+        self._safe_zone: str = ""  # "" = hidden, else a key of SAFE_ZONES
+        self._safe_zone_label: str = ""
 
     def set_video_frame(self, img: QImage | None, src_w: int, src_h: int) -> None:
-        if img is not None and not img.isNull() and max(img.width(), img.height()) > 840:
+        limit = int(min(840, max(360, max(self.width(), self.height()) * self.devicePixelRatioF())))
+        if img is not None and not img.isNull() and max(img.width(), img.height()) > limit:
             img = img.scaled(
-                840,
-                840,
+                limit,
+                limit,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.FastTransformation,
             )
@@ -127,6 +141,12 @@ class VideoPreviewWidget(QWidget):
         self._src_w = max(2, src_w)
         self._src_h = max(2, src_h)
         self._cached_grade_key = None
+        self.update()
+
+    def set_safe_zone(self, zone_id: str, label: str = "") -> None:
+        """Show the platform safe area guide (empty zone_id hides it)."""
+        self._safe_zone = zone_id or ""
+        self._safe_zone_label = label
         self.update()
 
     def set_state(
@@ -154,14 +174,32 @@ class VideoPreviewWidget(QWidget):
 
         rendered: list[tuple[int, QImage, QRectF, CaptionStyle]] = []
         active_keys: set[tuple] = set()
-        for seg_idx, text, st in self._layers:
+        for layer in self._layers:
+            seg_idx, text, st = layer[0], layer[1], layer[2]
+            anim_t = layer[3] if len(layer) > 3 else None  # (local_t, seg_duration) or None
             key = (text, out_w, out_h, tuple(asdict(st).items()))
             active_keys.add(key)
+            if has_motion(st) and anim_t is not None:
+                animator = self._anim_cache.get(key)
+                if animator is None:
+                    animator = AnimatedCaption(text, st, out_w, out_h)
+                    self._anim_cache[key] = animator
+                # Painted straight onto the widget at display scale in paintEvent
+                rendered.append((seg_idx, key, animator.box_rect, st, (animator, anim_t[0], anim_t[1])))
+                continue
             if key not in self._layer_cache:
                 res = render_caption_image(text, st, out_w, out_h)
                 self._layer_cache[key] = (res.image, res.box_rect)
-            img, box = self._layer_cache[key]
-            rendered.append((seg_idx, img, box, st))
+            _img, box = self._layer_cache[key]
+            rendered.append((seg_idx, key, box, st, None))
+        if len(self._scaled_cache) > 32:
+            for k in list(self._scaled_cache.keys()):
+                if k[0] not in active_keys:
+                    del self._scaled_cache[k]
+        if len(self._anim_cache) > 24:
+            for k in list(self._anim_cache.keys()):
+                if k not in active_keys:
+                    del self._anim_cache[k]
 
         # Prune stale cache entries so memory stays small while scrubbing/typing
         if len(self._layer_cache) > 48:
@@ -210,12 +248,15 @@ class VideoPreviewWidget(QWidget):
         self._cached_grade_key = grade_key
         return img
 
-    def _draw_video_composition(self, out_w: int, out_h: int) -> QImage:
+    def _draw_video_composition(self, out_w: int, out_h: int, target_w: float = 0.0, target_h: float = 0.0) -> QImage:
         """Compose a preview-resolution video frame matching FFmpeg's crop, color, aspect & fit logic."""
-        # Use a fast preview resolution capped at ~720px on longest side
-        scale = min(1.0, 720.0 / max(out_w, out_h))
-        pw = max(2, int(round(out_w * scale)))
-        ph = max(2, int(round(out_h * scale)))
+        if target_w > 1 and target_h > 1:
+            # Exactly the on-screen size: no second rescale when painting
+            pw, ph = max(2, int(round(target_w))), max(2, int(round(target_h)))
+        else:
+            scale = min(1.0, 720.0 / max(out_w, out_h))
+            pw = max(2, int(round(out_w * scale)))
+            ph = max(2, int(round(out_h * scale)))
 
         comp = QImage(pw, ph, QImage.Format.Format_ARGB32_Premultiplied)
         comp.fill(QColor(self._edit.pad_color) if self._edit.fit_mode == "solid_pad" else QColor("#090b10"))
@@ -301,7 +342,8 @@ class VideoPreviewWidget(QWidget):
         self._canvas_rect_widget = QRectF(disp_x, disp_y, disp_w, disp_h)
 
         # Draw video canvas
-        comp = self._draw_video_composition(out_w, out_h)
+        dpr = self.devicePixelRatioF()
+        comp = self._draw_video_composition(out_w, out_h, disp_w * dpr, disp_h * dpr)
         painter.drawImage(self._canvas_rect_widget, comp)
 
         # Draw subtle frame border
@@ -312,14 +354,53 @@ class VideoPreviewWidget(QWidget):
         self._ensure_layers_rendered(out_w, out_h)
         sx = disp_w / out_w
         sy = disp_h / out_h
+
+        show_safe = bool(self._safe_zone) and safe_applies_to(out_w, out_h)
+        if show_safe:
+            sr = safe_rect(self._safe_zone, out_w, out_h)
+            safe_w = QRectF(disp_x + sr.x() * sx, disp_y + sr.y() * sy, sr.width() * sx, sr.height() * sy)
+            shade = QColor(244, 63, 94, 38)
+            canvas = self._canvas_rect_widget
+            painter.fillRect(QRectF(canvas.left(), canvas.top(), canvas.width(), safe_w.top() - canvas.top()), shade)
+            painter.fillRect(QRectF(canvas.left(), safe_w.bottom(), canvas.width(), canvas.bottom() - safe_w.bottom()), shade)
+            painter.fillRect(QRectF(canvas.left(), safe_w.top(), safe_w.left() - canvas.left(), safe_w.height()), shade)
+            painter.fillRect(QRectF(safe_w.right(), safe_w.top(), canvas.right() - safe_w.right(), safe_w.height()), shade)
+            painter.setPen(QPen(QColor("#22c55e"), 1.2, Qt.PenStyle.DashLine))
+            painter.drawRect(safe_w)
+            if self._safe_zone_label:
+                lf = QFont(self.font().family(), 8)
+                painter.setFont(lf)
+                painter.setPen(QColor("#86efac"))
+                painter.drawText(QRectF(safe_w.left() + 4, safe_w.bottom() - 16, safe_w.width() - 8, 14),
+                                 Qt.AlignmentFlag.AlignLeft, f"Safe Zone • {self._safe_zone_label}")
         self._layer_widget_boxes = []
         show_badges = len(self._rendered_layers) > 1
         badge_font = QFont(self.font().family(), 9)
         badge_font.setBold(True)
 
-        for seg_idx, img, box, st in self._rendered_layers:
-            if not img.isNull():
-                painter.drawImage(self._canvas_rect_widget, img)
+        for seg_idx, key, box, st, anim in self._rendered_layers:
+            if anim is not None:
+                animator, a_t, a_dur = anim
+                painter.save()
+                painter.setClipRect(self._canvas_rect_widget)
+                painter.translate(disp_x, disp_y)
+                painter.scale(sx, sy)
+                animator.paint(painter, a_t, a_dur)
+                painter.restore()
+            else:
+                skey = (key, int(round(disp_w)), int(round(disp_h)), self.devicePixelRatioF())
+                scaled = self._scaled_cache.get(skey)
+                if scaled is None:
+                    full = self._layer_cache[key][0]
+                    dpr = self.devicePixelRatioF()
+                    scaled = full.scaled(
+                        max(1, int(round(disp_w * dpr))),
+                        max(1, int(round(disp_h * dpr))),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self._scaled_cache[skey] = scaled
+                painter.drawImage(self._canvas_rect_widget, scaled)
             if not box.isEmpty():
                 widget_box = QRectF(
                     disp_x + box.x() * sx,
@@ -329,7 +410,11 @@ class VideoPreviewWidget(QWidget):
                 )
                 self._layer_widget_boxes.append((seg_idx, widget_box, st))
                 is_active = seg_idx == self._selected_idx
-                if is_active:
+                outside = show_safe and not safe_is_inside(box, self._safe_zone, out_w, out_h)
+                if outside:
+                    pen_col = QColor("#f43f5e")
+                    pen_w = 2.0
+                elif is_active:
                     pen_col = QColor("#38bdf8") if self._dragging else QColor("#818cf8")
                     pen_w = 1.8
                 else:
@@ -343,7 +428,8 @@ class VideoPreviewWidget(QWidget):
                     painter.fillRect(badge_rect, QColor("#2563eb" if is_active else "#334155"))
                     painter.setPen(QColor("#ffffff"))
                     painter.setFont(badge_font)
-                    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, f"#{seg_idx + 1}")
+                    label = f"H{seg_idx - HOOK_LAYER_BASE + 1}" if seg_idx >= HOOK_LAYER_BASE else f"#{seg_idx + 1}"
+                    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, label)
 
         # Draw center snap guides while dragging
         if self._dragging:
@@ -359,7 +445,8 @@ class VideoPreviewWidget(QWidget):
         painter.end()
 
     def _active_layer_pos(self, seg_idx: int) -> tuple[float, float]:
-        for idx, _txt, st in self._layers:
+        for layer in self._layers:
+            idx, st = layer[0], layer[2]
             if idx == seg_idx:
                 return st.x_pct, st.y_pct
         return 50.0, 80.0

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -68,9 +68,23 @@ class CaptionStyle:
     bg_radius: int = 18
     align: str = "center"  # "left", "center", "right"
     x_pct: float = 50.0  # 0..100 (% of output width)
-    y_pct: float = 80.0  # 0..100 (% of output height)
+    y_pct: float = 75.0  # 0..100 (% of output height); 75 keeps 9:16 captions above app buttons
     max_width_pct: float = 88.0  # Max text wrap width % of output width
     line_spacing: float = 1.25
+    # Motion: see app/caption_animation.py ANIMATIONS for the ids
+    animation: str = "none"
+    anim_in: str = "none"  # entrance motion, see caption_animation.IN_MOTIONS
+    anim_out: str = "none"  # exit motion, see caption_animation.OUT_MOTIONS
+    anim_speed: float = 1.0  # 0.5 = slower, 2.0 = faster
+    highlight_color: str = "#FFE135"  # active word colour for karaoke / word effects
+    # Static looks: highlighted word, gradient text and glow (see caption_renderer)
+    emphasis: str = "none"  # "none", "color" (recolour the word) or "box" (word on a colour box)
+    emphasis_target: str = "last"  # "last", "first" or "alternate", see text_units.emphasis_ranges
+    emphasis_color: str = "#39FF14"  # word colour ("color") or box colour ("box")
+    emphasis_text_color: str = "#000000"  # word text colour inside the box ("box")
+    text_gradient: str = ""  # "" = solid text_color, else 2+ comma-separated hex colours, left to right
+    glow_enabled: bool = False
+    glow_color: str = "#A855F7"
 
 
 @dataclass
@@ -154,6 +168,8 @@ class ProjectTemplate:
     name: str = "Default"
     caption_mode: str = "shared"  # "shared" or "per_video"
     shared_segments: list[CaptionSegment] = field(default_factory=lambda: [CaptionSegment()])
+    # Hook banners shown on every video (usually near the top), on top of captions.
+    hook_segments: list[CaptionSegment] = field(default_factory=list)
     style: CaptionStyle = field(default_factory=CaptionStyle)
     edit: VideoEditSettings = field(default_factory=VideoEditSettings)
     export: ExportSettings = field(default_factory=ExportSettings)
@@ -164,13 +180,16 @@ class ProjectTemplate:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProjectTemplate":
         shared = [CaptionSegment.from_dict(s) for s in data.get("shared_segments", [])] or [CaptionSegment()]
-        style = CaptionStyle(**data.get("style", {}))
+        hooks = [CaptionSegment.from_dict(s) for s in data.get("hook_segments", [])]
+        style_keys = {f.name for f in fields(CaptionStyle)}
+        style = CaptionStyle(**{k: v for k, v in data.get("style", {}).items() if k in style_keys})
         edit = VideoEditSettings(**data.get("edit", {}))
         export = ExportSettings(**data.get("export", {}))
         return cls(
             name=data.get("name", "Template"),
             caption_mode=data.get("caption_mode", "shared"),
             shared_segments=shared,
+            hook_segments=hooks,
             style=style,
             edit=edit,
             export=export,
@@ -186,6 +205,142 @@ class ProjectTemplate:
 
 
 STYLE_PRESETS: dict[str, dict[str, Any]] = {
+    # --- Subtitle looks (gallery order: bars, outline, two-colour words, gradients, glow) ---
+    "Black Bar": {
+        "font_size": 50,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": True,
+        "bg_color": "#000000",
+        "bg_opacity": 255,
+        "bg_padding_x": 26,
+        "bg_padding_y": 10,
+        "bg_radius": 0,
+    },
+    "White Bar": {
+        "font_size": 50,
+        "bold": True,
+        "text_color": "#111111",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": True,
+        "bg_color": "#FFFFFF",
+        "bg_opacity": 255,
+        "bg_padding_x": 26,
+        "bg_padding_y": 10,
+        "bg_radius": 18,
+    },
+    "Border": {
+        "font_size": 56,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 9,
+        "shadow_enabled": False,
+        "bg_enabled": False,
+    },
+    "Highlight": {
+        "font_size": 58,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 7,
+        "shadow_enabled": False,
+        "bg_enabled": False,
+        "emphasis": "color",
+        "emphasis_target": "last",
+        "emphasis_color": "#39FF14",
+    },
+    "Block": {
+        "font_size": 56,
+        "bold": True,
+        "text_color": "#FFE135",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": False,
+        "emphasis": "box",
+        "emphasis_target": "last",
+        "emphasis_color": "#FFE135",
+        "emphasis_text_color": "#000000",
+    },
+    "Translucent": {
+        "font_size": 52,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": True,
+        "bg_color": "#000000",
+        "bg_opacity": 140,
+        "bg_padding_x": 24,
+        "bg_padding_y": 10,
+        "bg_radius": 14,
+        "emphasis": "color",
+        "emphasis_target": "last",
+        "emphasis_color": "#FFE135",
+    },
+    "Red Word Box": {
+        "font_size": 56,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 6,
+        "shadow_enabled": False,
+        "bg_enabled": False,
+        "emphasis": "box",
+        "emphasis_target": "last",
+        "emphasis_color": "#FF2D55",
+        "emphasis_text_color": "#FFFFFF",
+    },
+    "Mint Gradient": {
+        "font_size": 58,
+        "bold": True,
+        "text_color": "#34D399",
+        "text_gradient": "#A7F3D0,#34D399,#22D3EE",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 6,
+        "shadow_enabled": False,
+        "bg_enabled": False,
+    },
+    "Sunset Gradient": {
+        "font_size": 58,
+        "bold": True,
+        "text_color": "#FB923C",
+        "text_gradient": "#FDE047,#FB923C,#F43F5E",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 6,
+        "shadow_enabled": False,
+        "bg_enabled": False,
+    },
+    "Neon Glow": {
+        "font_size": 56,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": False,
+        "glow_enabled": True,
+        "glow_color": "#A855F7",
+    },
+    "Drop Shadow": {
+        "font_size": 58,
+        "bold": True,
+        "text_color": "#FFE135",
+        "outline_enabled": False,
+        "shadow_enabled": True,
+        "shadow_color": "#000000",
+        "shadow_opacity": 255,
+        "shadow_offset_x": 5,
+        "shadow_offset_y": 6,
+        "bg_enabled": False,
+    },
     "TikTok Yellow Bold": {
         "font_size": 58,
         "bold": True,
@@ -244,6 +399,120 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "shadow_opacity": 210,
         "bg_enabled": False,
     },
+    "🔥 Karaoke Yellow": {
+        "font_size": 60,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 6,
+        "shadow_enabled": True,
+        "bg_enabled": False,
+        "animation": "karaoke",
+        "highlight_color": "#FFE135",
+        "anim_in": "pop",
+        "anim_out": "fade",
+    },
+    "🔥 Word Pop Green": {
+        "font_size": 62,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 6,
+        "shadow_enabled": True,
+        "bg_enabled": False,
+        "animation": "word_pop",
+        "highlight_color": "#39FF14",
+        "anim_in": "none",
+        "anim_out": "fade",
+    },
+    "🔥 Pop Box": {
+        "font_size": 52,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": True,
+        "bg_color": "#7C3AED",
+        "bg_opacity": 240,
+        "bg_padding_x": 28,
+        "bg_padding_y": 14,
+        "bg_radius": 20,
+        "animation": "none",
+        "anim_in": "pop",
+        "anim_out": "zoom_out",
+    },
+    "🔥 Typewriter Clean": {
+        "font_size": 50,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": True,
+        "bg_color": "#000000",
+        "bg_opacity": 170,
+        "bg_padding_x": 24,
+        "bg_padding_y": 12,
+        "bg_radius": 12,
+        "animation": "typewriter",
+        "anim_in": "none",
+        "anim_out": "fade",
+    },
+    "✨ Slide Smooth": {
+        "font_size": 56,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 5,
+        "shadow_enabled": True,
+        "bg_enabled": False,
+        "animation": "none",
+        "anim_in": "slide_up",
+        "anim_out": "slide_up",
+    },
+    "✨ Bounce Drop": {
+        "font_size": 58,
+        "bold": True,
+        "text_color": "#FFE135",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 6,
+        "shadow_enabled": True,
+        "bg_enabled": False,
+        "animation": "none",
+        "anim_in": "drop_bounce",
+        "anim_out": "drop",
+    },
+    "✨ Zoom Cinematic": {
+        "font_size": 54,
+        "bold": True,
+        "text_color": "#FFFFFF",
+        "outline_enabled": False,
+        "shadow_enabled": True,
+        "shadow_opacity": 220,
+        "bg_enabled": False,
+        "animation": "none",
+        "anim_in": "zoom_in",
+        "anim_out": "zoom_out",
+    },
+    "✨ Spin Pop Box": {
+        "font_size": 52,
+        "bold": True,
+        "text_color": "#111111",
+        "outline_enabled": False,
+        "shadow_enabled": False,
+        "bg_enabled": True,
+        "bg_color": "#22D3EE",
+        "bg_opacity": 245,
+        "bg_padding_x": 26,
+        "bg_padding_y": 12,
+        "bg_radius": 18,
+        "animation": "none",
+        "anim_in": "spin",
+        "anim_out": "pop_out",
+    },
     "Royal Gold Box": {
         "font_size": 50,
         "bold": True,
@@ -260,6 +529,64 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "bg_radius": 14,
     },
 }
+
+# Look fields every preset sets, so picking a look fully replaces the previous one
+# (motion fields are left alone unless the preset names them).
+LOOK_DEFAULTS: dict[str, Any] = {
+    "emphasis": "none",
+    "text_gradient": "",
+    "glow_enabled": False,
+}
+
+
+def preset_values(name: str) -> dict[str, Any]:
+    """Style values of a preset, including the look fields it leaves at default."""
+    preset = STYLE_PRESETS.get(name)
+    if preset is None:
+        return {}
+    return {**LOOK_DEFAULTS, **preset}
+
+
+
+_HOOK_BOX_BASE: dict[str, Any] = {
+    "font_size": 64,
+    "bold": True,
+    "outline_enabled": False,
+    "shadow_enabled": False,
+    "bg_enabled": True,
+    "bg_opacity": 255,
+    "bg_padding_x": 30,
+    "bg_padding_y": 16,
+    "bg_radius": 16,
+    "align": "center",
+    "max_width_pct": 76.0,  # stays clear of the right-side app buttons
+}
+
+HOOK_PRESETS: dict[str, dict[str, Any]] = {
+    "Yellow Box": {**_HOOK_BOX_BASE, "text_color": "#111111", "bg_color": "#FFE135"},
+    "Red Box": {**_HOOK_BOX_BASE, "text_color": "#FFFFFF", "bg_color": "#E11D48"},
+    "Black Box": {**_HOOK_BOX_BASE, "text_color": "#FFFFFF", "bg_color": "#111111", "bg_opacity": 225},
+    "White Box": {**_HOOK_BOX_BASE, "text_color": "#111111", "bg_color": "#FFFFFF"},
+    "Bold Outline": {
+        **_HOOK_BOX_BASE,
+        "bg_enabled": False,
+        "text_color": "#FFE135",
+        "outline_enabled": True,
+        "outline_color": "#000000",
+        "outline_width": 7,
+        "shadow_enabled": True,
+    },
+}
+
+HOOK_DEFAULT_TEXT = "សូមមើលរហូតដល់ចប់!"
+
+
+def new_hook_segment(text: str = HOOK_DEFAULT_TEXT, preset: str = "Yellow Box", y_pct: float = 18.0) -> CaptionSegment:
+    """Create a hook banner layer: a caption with a bold box style near the top."""
+    overrides = dict(HOOK_PRESETS.get(preset, HOOK_PRESETS["Yellow Box"]))
+    overrides["hook_preset"] = preset
+    overrides.setdefault("anim_in", "pop")
+    return CaptionSegment(text=text, start_sec=0.0, end_sec=0.0, x_pct=50.0, y_pct=y_pct, style_overrides=overrides)
 
 
 ASPECT_RATIO_DIMENSIONS: dict[str, tuple[int, int] | None] = {
@@ -395,6 +722,10 @@ def parse_srt_file(path: str | Path) -> list[CaptionSegment]:
 def resolve_segment_style(base_style: CaptionStyle, seg: CaptionSegment) -> CaptionStyle:
     """Return effective CaptionStyle for a CaptionSegment with its overrides and position."""
     merged = replace(base_style)
+    if seg.style_overrides and "hook_preset" in seg.style_overrides:
+        # hook banners keep their own look; caption looks (highlight word, gradient, glow) don't leak in
+        for k, v in LOOK_DEFAULTS.items():
+            setattr(merged, k, v)
     if seg.style_overrides:
         valid_fields = {k for k in asdict(base_style).keys()}
         for k, v in seg.style_overrides.items():

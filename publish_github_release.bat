@@ -43,11 +43,19 @@ if not exist "dist\ONC_Caption_Studio_Setup.exe" (
     call build_exe.bat
 )
 
+echo Writing SHA-256 checksum for the auto-updater...
+powershell -NoProfile -Command "(Get-FileHash 'dist\ONC_Caption_Studio_Setup.exe' -Algorithm SHA256).Hash.ToLower() | Set-Content -Encoding ascii 'dist\ONC_Caption_Studio_Setup.exe.sha256'"
+if errorlevel 1 (
+    echo [ERROR] Could not write SHA-256 checksum.
+    pause
+    exit /b 1
+)
+
 echo Creating GitHub Release v%VER% and uploading ONC_Caption_Studio_Setup.exe...
-"%GH%" release create "v%VER%" "dist\ONC_Caption_Studio_Setup.exe" --repo "boengpaemeanchey-blip/Sokkung" --title "ONC Caption Studio v%VER%" --notes "ONC Caption Studio v%VER% by Sokkong - Play/Pause video preview, Batch Khmer Caption, Crop, Color Grading, and 720p-4K Export."
+"%GH%" release create "v%VER%" "dist\ONC_Caption_Studio_Setup.exe" "dist\ONC_Caption_Studio_Setup.exe.sha256" --repo "boengpaemeanchey-blip/Sokkung" --title "ONC Caption Studio v%VER%" --notes "ONC Caption Studio v%VER% by Sokkong - Play/Pause video preview, Batch Khmer Caption, Crop, Color Grading, and 720p-4K Export."
 if errorlevel 1 (
     echo Release v%VER% already exists, updating Setup.exe asset...
-    "%GH%" release upload "v%VER%" "dist\ONC_Caption_Studio_Setup.exe" --repo "boengpaemeanchey-blip/Sokkung" --clobber
+    "%GH%" release upload "v%VER%" "dist\ONC_Caption_Studio_Setup.exe" "dist\ONC_Caption_Studio_Setup.exe.sha256" --repo "boengpaemeanchey-blip/Sokkung" --clobber
 )
 echo Done!
 pause

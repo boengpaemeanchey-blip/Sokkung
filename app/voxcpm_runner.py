@@ -14,7 +14,9 @@ from pathlib import Path
 
 
 def _emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    # ASCII-only JSON: Windows pipes default to a legacy code page (cp1252)
+    # that cannot encode Khmer, so escape non-ASCII as \uXXXX.
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 

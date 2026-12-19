@@ -350,8 +350,8 @@ class VoxCpmInstallWorker(QThread):
                 torch_cmd = [str(pip_exe), "install", "torch", "torchaudio"]
 
             self._run_streamed(torch_cmd)
-            self.log_line.emit("Installing voxcpm & soundfile...")
-            self._run_streamed([str(pip_exe), "install", "voxcpm", "soundfile"])
+            self.log_line.emit("Installing voxcpm, soundfile & speech-to-text libraries...")
+            self._run_streamed([str(pip_exe), "install", "voxcpm", "soundfile", "transformers", "librosa"])
             self.finished_install.emit(True, "VoxCPM2 AI Engine installed successfully!")
         except Exception as exc:
             self.finished_install.emit(False, str(exc))

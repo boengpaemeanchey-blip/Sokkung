@@ -26,6 +26,7 @@ class UpdateInfo:
     download_url: str
     notes: str = ""
     sha256: str = ""
+    sha256_url: str = ""
 
 
 def parse_version_tuple(version_str: str) -> tuple[int, ...]:
@@ -42,6 +43,26 @@ def is_newer_version(remote_version: str, current_version: str) -> bool:
     r.extend([0] * (max_len - len(r)))
     c.extend([0] * (max_len - len(c)))
     return tuple(r) > tuple(c)
+
+
+def _asset_sha256(asset: dict, assets: list[dict]) -> tuple[str, str]:
+    """Return (sha256_hex, sha256_sidecar_url) for a GitHub release asset.
+
+    GitHub reports a "digest" ("sha256:<hex>") for each uploaded asset. As a
+    fallback, a sidecar asset named "<installer>.sha256" can be published.
+    """
+    digest = str(asset.get("digest", "") or "").strip().lower()
+    if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", digest[7:]):
+        return digest[7:], ""
+    sidecar_name = f"{asset.get('name', '')}.sha256".lower()
+    sidecar = next((a for a in assets if str(a.get("name", "")).lower() == sidecar_name), None)
+    return "", str(sidecar.get("browser_download_url", "")) if sidecar else ""
+
+
+def _parse_sha256_text(text: str) -> str:
+    """Extract the first 64-char hex digest from a .sha256 file's text."""
+    m = re.search(r"\b[0-9a-fA-F]{64}\b", text or "")
+    return m.group(0).lower() if m else ""
 
 
 def fetch_update_info(endpoint_url: str = DEFAULT_UPDATE_URL, timeout: int = 10) -> UpdateInfo | None:
@@ -80,10 +101,13 @@ def fetch_update_info(endpoint_url: str = DEFAULT_UPDATE_URL, timeout: int = 10)
             )
             if not exe_asset:
                 continue
+            sha, sha_url = _asset_sha256(exe_asset, rel.get("assets", []))
             cand = UpdateInfo(
                 version=tag.lstrip("vV"),
                 download_url=str(exe_asset.get("browser_download_url", "")),
                 notes=str(rel.get("body", "") or ""),
+                sha256=sha,
+                sha256_url=sha_url,
             )
             if best_info is None or is_newer_version(cand.version, best_info.version):
                 best_info = cand
@@ -104,7 +128,8 @@ def fetch_update_info(endpoint_url: str = DEFAULT_UPDATE_URL, timeout: int = 10)
         dl_url = str(exe_asset.get("browser_download_url", "")) if exe_asset else ""
         if not dl_url:
             return None
-        return UpdateInfo(version=version, download_url=dl_url, notes=notes)
+        sha, sha_url = _asset_sha256(exe_asset, data.get("assets", []))
+        return UpdateInfo(version=version, download_url=dl_url, notes=notes, sha256=sha, sha256_url=sha_url)
 
     # Generic JSON manifest format
     version = str(data.get("version", "0.0.0")).lstrip("vV")
@@ -179,11 +204,24 @@ class UpdateDownloadWorker(QThread):
                             self.progress.emit(min(99, int(downloaded / total * 100)))
             self.progress.emit(100)
 
-            if self.info.sha256:
-                digest = hashlib.sha256(target.read_bytes()).hexdigest().lower()
-                if digest != self.info.sha256.lower():
-                    target.unlink(missing_ok=True)
-                    raise ValueError("SHA-256 verification failed for downloaded update.")
+            expected = self.info.sha256.strip().lower()
+            if not expected and self.info.sha256_url:
+                sreq = urllib.request.Request(
+                    self.info.sha256_url,
+                    headers={"User-Agent": "ONC-Caption-Studio-Updater/1.0"},
+                )
+                with urllib.request.urlopen(sreq, timeout=30) as sresp:
+                    expected = _parse_sha256_text(sresp.read(4096).decode("utf-8", errors="replace"))
+            if not expected:
+                target.unlink(missing_ok=True)
+                raise ValueError("Update has no SHA-256 checksum, so it cannot be verified. Download it from GitHub manually.")
+            hasher = hashlib.sha256()
+            with target.open("rb") as fh:
+                for block in iter(lambda: fh.read(1024 * 1024), b""):
+                    hasher.update(block)
+            if hasher.hexdigest().lower() != expected:
+                target.unlink(missing_ok=True)
+                raise ValueError("SHA-256 verification failed for downloaded update.")
 
             self.download_finished.emit(True, str(target))
         except Exception as exc:

@@ -39,6 +39,7 @@ class AppSettings:
     default_encoder: str = "auto"
     auto_check_updates: bool = True
     last_checked_at: str = ""
+    safe_zone: str = "all"  # "" hides the guide; see app/safe_zones.py
 
 
 def load_app_settings() -> AppSettings:

@@ -78,6 +78,7 @@ from app.models import (
     format_time_mmss,
     next_caption_y,
     parse_srt_file,
+    preset_values,
     resolve_segment_style,
 )
 from app.settings_manager import AppSettings, load_app_settings, save_app_settings
@@ -86,6 +87,14 @@ from app.ui.settings_dialog import SettingsDialog
 from app.ui.theme import DARK_STYLESHEET, build_dark_palette
 from app.ui.voice_tab import VoiceCloneTab
 from app.updater import UpdateCheckWorker, UpdateInfo
+from app.auto_caption import AutoCaptionWorker
+from app.caption_animation import ANIMATIONS, IN_MOTIONS, OUT_MOTIONS, segment_window
+from app.caption_renderer import render_caption_image
+from app.safe_zones import SAFE_ZONES, applies_to as safe_applies_to, fit_inside, is_inside as safe_is_inside
+from app.ui.hook_panel import HookPanel
+from app.ui.style_gallery import EFFECTS, TEXT_GRADIENTS, QuickStyleBar, StyleGallery, StyleStrip
+from app.text_units import EMPHASIS_MODES, EMPHASIS_TARGETS
+from app.ui.preview_widget import HOOK_LAYER_BASE
 from app.voice_cloner import VoiceCloneWorker, VoiceJobItem
 
 
@@ -232,6 +241,9 @@ class MainWindow(QMainWindow):
         self.videos: list[VideoItem] = []
         self.caption_mode: str = "shared"  # "shared" or "per_video"
         self.shared_segments: list[CaptionSegment] = [CaptionSegment()]
+        self.hook_segments: list[CaptionSegment] = []
+        self._hook_focus: bool = False  # True while a hook (not a caption) is being edited
+        self._hook_count: int = 0
         self.style: CaptionStyle = CaptionStyle(font_family=self.app_settings.default_font or "AKbalthom Freedom Plus")
         self.edit: VideoEditSettings = VideoEditSettings()
         self.export: ExportSettings = ExportSettings(
@@ -246,6 +258,7 @@ class MainWindow(QMainWindow):
         self._frame_thread: FrameLoaderThread | None = None
         self._worker: BatchExportWorker | None = None
         self._batch_voice_worker: VoiceCloneWorker | None = None
+        self._auto_caption_worker: AutoCaptionWorker | None = None
         self._batch_total_count: int = 0
         self._batch_done_count: int = 0
         self._startup_update_worker: UpdateCheckWorker | None = None
@@ -413,6 +426,11 @@ class MainWindow(QMainWindow):
         batch_cap_row.addWidget(self.btn_import_srt)
         left_lay.addLayout(batch_cap_row)
 
+        self.btn_auto_caption = QPushButton()
+        self.btn_auto_caption.setObjectName("TealSoftBtn")
+        self.btn_auto_caption.clicked.connect(self._toggle_auto_caption)
+        left_lay.addWidget(self.btn_auto_caption)
+
         splitter.addWidget(left_card)
 
         # === CENTER PANEL: LIVE PREVIEW ===
@@ -430,8 +448,14 @@ class MainWindow(QMainWindow):
             "color: #a5b4fc; background-color: #1f2440; border: 1px solid #3f4775; "
             "border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: bold;"
         )
+        self.btn_quick_toggle = QPushButton("🎨")
+        self.btn_quick_toggle.setObjectName("PresetBtn")
+        self.btn_quick_toggle.setCheckable(True)
+        self.btn_quick_toggle.setChecked(True)
+        self.btn_quick_toggle.setFixedWidth(38)
         prev_top.addWidget(self.lbl_preview_header)
         prev_top.addStretch()
+        prev_top.addWidget(self.btn_quick_toggle)
         prev_top.addWidget(self.lbl_video_info)
         center_lay.addLayout(prev_top)
 
@@ -439,7 +463,18 @@ class MainWindow(QMainWindow):
         self.preview_widget.position_changed.connect(self._on_preview_dragged)
         self.preview_widget.layer_selected.connect(self._on_preview_layer_selected)
         self.preview_widget.edit_requested.connect(self._focus_caption_editor)
-        center_lay.addWidget(self.preview_widget, 1)
+        preview_row = QHBoxLayout()
+        preview_row.setSpacing(8)
+        preview_row.addWidget(self.preview_widget, 1)
+        self.quick_bar = QuickStyleBar()
+        self.quick_bar.font_variant.connect(self._quick_font_variant)
+        self.quick_bar.color_picked.connect(self._quick_color)
+        self.quick_bar.effect_picked.connect(self._quick_effect)
+        self.quick_bar.align_picked.connect(self._quick_align)
+        self.quick_bar.emphasis_picked.connect(self._quick_emphasis)
+        preview_row.addWidget(self.quick_bar)
+        self.btn_quick_toggle.toggled.connect(self.quick_bar.setVisible)
+        center_lay.addLayout(preview_row, 1)
 
         # Timeline Scrub & Playback Transport
         scrub_row = QHBoxLayout()
@@ -473,6 +508,11 @@ class MainWindow(QMainWindow):
         scrub_row.addWidget(self.lbl_time_max)
         center_lay.addLayout(scrub_row)
 
+        # One-click subtitle looks under the video
+        self.style_strip = StyleStrip(list(STYLE_PRESETS.keys()))
+        self.style_strip.preset_chosen.connect(self._apply_style_preset)
+        center_lay.addWidget(self.style_strip)
+
         # Quick Position Snaps & Multi-Caption Quick Add
         snap_row = QHBoxLayout()
         for label, xp, yp in [
@@ -492,6 +532,23 @@ class MainWindow(QMainWindow):
         self.btn_preview_add_cap.clicked.connect(self._quick_add_caption_from_preview)
         snap_row.addWidget(self.btn_preview_add_cap)
         center_lay.addLayout(snap_row)
+
+        safe_row = QHBoxLayout()
+        self.lbl_safe_zone = QLabel()
+        self.cmb_safe_zone = QComboBox()
+        self.cmb_safe_zone.addItem("Off", "")
+        for zid, z in SAFE_ZONES.items():
+            self.cmb_safe_zone.addItem(z.label_km, zid)
+        zi = self.cmb_safe_zone.findData(self.app_settings.safe_zone)
+        self.cmb_safe_zone.setCurrentIndex(zi if zi >= 0 else 1)
+        self.cmb_safe_zone.currentIndexChanged.connect(self._on_safe_zone_changed)
+        self.btn_fit_safe = QPushButton()
+        self.btn_fit_safe.setObjectName("TealSoftBtn")
+        self.btn_fit_safe.clicked.connect(self._fit_all_layers_in_safe_zone)
+        safe_row.addWidget(self.lbl_safe_zone)
+        safe_row.addWidget(self.cmb_safe_zone, 1)
+        safe_row.addWidget(self.btn_fit_safe)
+        center_lay.addLayout(safe_row)
 
         splitter.addWidget(center_card)
 
@@ -566,6 +623,17 @@ class MainWindow(QMainWindow):
         mlay.addLayout(helper_row)
         lay.addWidget(grp_mode)
 
+        # Hook banners (shown on every video, usually at the top)
+        self.grp_hook = SectionCard("ផ្ទាំងអក្សរ Hook (ខាងលើវីដេអូ)", "SectionRose", "#fb7185")
+        hlay = QVBoxLayout(self.grp_hook.body)
+        hlay.setContentsMargins(0, 0, 0, 0)
+        self.hook_panel = HookPanel(ColorButton)
+        self.hook_panel.set_hooks(self.hook_segments)
+        self.hook_panel.hooks_changed.connect(self._on_hooks_changed)
+        self.hook_panel.hook_selected.connect(self._on_hook_selected)
+        hlay.addWidget(self.hook_panel)
+        lay.addWidget(self.grp_hook)
+
         # Segments & Text Group
         grp_text = SectionCard("សរសេរអក្សរ Caption (Text & Timing)", "SectionPink", "#f472b6")
         self.grp_text = grp_text
@@ -625,19 +693,67 @@ class MainWindow(QMainWindow):
         lay.addWidget(grp_text)
 
         # Quick Style Presets
-        grp_presets = SectionCard("ម៉ូដអក្សររហ័ស (Style Presets)", "SectionAmber", "#fbbf24")
+        grp_presets = SectionCard("ម៉ូត Subtitle (Subtitle Styles)", "SectionAmber", "#fbbf24")
         self.grp_presets = grp_presets
-        play = QGridLayout(grp_presets.body)
+        play = QVBoxLayout(grp_presets.body)
         play.setContentsMargins(0, 0, 0, 0)
         play.setSpacing(6)
         self.lbl_presets = QLabel()
-        play.addWidget(self.lbl_presets, 0, 0, 1, 2)
-        for idx, pname in enumerate(STYLE_PRESETS.keys()):
-            btn = QPushButton(pname)
-            btn.setObjectName("PresetBtn")
-            btn.clicked.connect(lambda _=False, name=pname: self._apply_style_preset(name))
-            play.addWidget(btn, 1 + (idx // 2), idx % 2)
+        self.lbl_presets.setObjectName("MutedLabel")
+        self.lbl_presets.setWordWrap(True)
+        play.addWidget(self.lbl_presets)
+        self.chk_style_all = QCheckBox()
+        self.chk_style_all.setChecked(True)
+        play.addWidget(self.chk_style_all)
+        self.style_gallery = StyleGallery(list(STYLE_PRESETS.keys()), columns=3)
+        self.style_gallery.preset_chosen.connect(self._apply_style_preset)
+        play.addWidget(self.style_gallery, 0, Qt.AlignmentFlag.AlignHCenter)
         lay.addWidget(grp_presets)
+
+        # Text animation (motion graphics)
+        self.grp_anim = SectionCard("ចលនាអក្សរ (Text Animation)", "SectionPink", "#f472b6")
+        alay = QFormLayout(self.grp_anim.body)
+        alay.setContentsMargins(0, 0, 0, 0)
+        alay.setSpacing(8)
+        self.cmb_animation = QComboBox()
+        for aid, (km, _en) in ANIMATIONS.items():
+            self.cmb_animation.addItem(km, aid)
+        self.cmb_animation.currentIndexChanged.connect(self._on_style_changed)
+        self.cmb_anim_in = QComboBox()
+        for aid, (km, _en) in IN_MOTIONS.items():
+            self.cmb_anim_in.addItem(km, aid)
+        self.cmb_anim_in.currentIndexChanged.connect(self._on_style_changed)
+        self.cmb_anim_out = QComboBox()
+        for aid, (km, _en) in OUT_MOTIONS.items():
+            self.cmb_anim_out.addItem(km, aid)
+        self.cmb_anim_out.currentIndexChanged.connect(self._on_style_changed)
+        self.lbl_anim_in = QLabel()
+        self.lbl_anim_out = QLabel()
+        self.spin_anim_speed = QDoubleSpinBox()
+        self.spin_anim_speed.setRange(0.5, 2.0)
+        self.spin_anim_speed.setSingleStep(0.25)
+        self.spin_anim_speed.setDecimals(2)
+        self.spin_anim_speed.setValue(1.0)
+        self.spin_anim_speed.valueChanged.connect(self._on_style_changed)
+        self.btn_highlight_color = ColorButton("#FFE135")
+        self.btn_highlight_color.color_changed.connect(self._on_style_changed)
+        self.btn_anim_all = QPushButton()
+        self.btn_anim_all.setObjectName("TealSoftBtn")
+        self.btn_anim_all.clicked.connect(self._apply_animation_to_all_captions)
+        self.lbl_anim_hint = QLabel()
+        self.lbl_anim_hint.setObjectName("MutedLabel")
+        self.lbl_anim_hint.setWordWrap(True)
+        self.lbl_anim_type = QLabel()
+        self.lbl_anim_speed = QLabel()
+        self.lbl_anim_hl = QLabel()
+        alay.addRow(self.lbl_anim_in, self.cmb_anim_in)
+        alay.addRow(self.lbl_anim_type, self.cmb_animation)
+        alay.addRow(self.lbl_anim_out, self.cmb_anim_out)
+        alay.addRow(self.lbl_anim_speed, self.spin_anim_speed)
+        alay.addRow(self.lbl_anim_hl, self.btn_highlight_color)
+        alay.addRow(self.btn_anim_all)
+        alay.addRow(self.lbl_anim_hint)
+        lay.addWidget(self.grp_anim)
 
         # Typography & Colors
         grp_style = SectionCard("ពុម្ពអក្សរ ពណ៌ និងទីតាំង (Font & Colors)", "SectionTeal", "#2dd4bf")
@@ -686,6 +802,13 @@ class MainWindow(QMainWindow):
         self.lbl_text_color = QLabel()
         slay.addRow(self.lbl_text_color, self.btn_text_color)
 
+        self.cmb_gradient = QComboBox()
+        for spec, km, _en in TEXT_GRADIENTS:
+            self.cmb_gradient.addItem(km, spec)
+        self.cmb_gradient.currentIndexChanged.connect(self._on_style_changed)
+        self.lbl_gradient = QLabel()
+        slay.addRow(self.lbl_gradient, self.cmb_gradient)
+
         # Outline
         out_row = QHBoxLayout()
         self.chk_outline = QCheckBox()
@@ -716,6 +839,18 @@ class MainWindow(QMainWindow):
         self.lbl_shadow = QLabel()
         slay.addRow(self.lbl_shadow, sh_row)
 
+        # Glow
+        gl_row = QHBoxLayout()
+        self.chk_glow = QCheckBox()
+        self.chk_glow.toggled.connect(self._on_style_changed)
+        self.btn_glow_color = ColorButton("#A855F7")
+        self.btn_glow_color.color_changed.connect(self._on_style_changed)
+        gl_row.addWidget(self.chk_glow)
+        gl_row.addWidget(self.btn_glow_color)
+        gl_row.addStretch(1)
+        self.lbl_glow = QLabel()
+        slay.addRow(self.lbl_glow, gl_row)
+
         # Background Box
         bg_row = QHBoxLayout()
         self.chk_bg = QCheckBox()
@@ -741,6 +876,33 @@ class MainWindow(QMainWindow):
         bg_row2.addWidget(self.lbl_bg_radius)
         bg_row2.addWidget(self.spin_bg_radius)
         slay.addRow("", bg_row2)
+
+        # Highlighted word (two-colour captions)
+        self.cmb_emphasis = QComboBox()
+        for key, (km, _en) in EMPHASIS_MODES.items():
+            self.cmb_emphasis.addItem(km, key)
+        self.cmb_emphasis.currentIndexChanged.connect(self._on_style_changed)
+        self.cmb_emphasis_target = QComboBox()
+        for key, (km, _en) in EMPHASIS_TARGETS.items():
+            self.cmb_emphasis_target.addItem(km, key)
+        self.cmb_emphasis_target.currentIndexChanged.connect(self._on_style_changed)
+        self.lbl_emphasis = QLabel()
+        self.lbl_emphasis_target = QLabel()
+        slay.addRow(self.lbl_emphasis, self.cmb_emphasis)
+        slay.addRow(self.lbl_emphasis_target, self.cmb_emphasis_target)
+        em_row = QHBoxLayout()
+        self.btn_emphasis_color = ColorButton("#39FF14")
+        self.btn_emphasis_color.color_changed.connect(self._on_style_changed)
+        self.btn_emphasis_text_color = ColorButton("#000000")
+        self.btn_emphasis_text_color.color_changed.connect(self._on_style_changed)
+        em_row.addWidget(self.btn_emphasis_color)
+        em_row.addWidget(self.btn_emphasis_text_color)
+        self.lbl_emphasis_colors = QLabel()
+        slay.addRow(self.lbl_emphasis_colors, em_row)
+        self.lbl_emphasis_hint = QLabel()
+        self.lbl_emphasis_hint.setObjectName("MutedLabel")
+        self.lbl_emphasis_hint.setWordWrap(True)
+        slay.addRow("", self.lbl_emphasis_hint)
 
         # Align & Position
         self.cmb_align = QComboBox()
@@ -1320,6 +1482,30 @@ class MainWindow(QMainWindow):
         self.lbl_queue_hint.setText(tr(L, "queue_hint"))
         self.btn_paste_batch.setText(tr(L, "btn_paste_batch"))
         self.btn_import_srt.setText(tr(L, "btn_import_srt"))
+        self._update_auto_caption_button()
+        self.hook_panel.set_language(L)
+        self.grp_anim.setTitle(tr(L, "anim_title"))
+        self.lbl_anim_type.setText(tr(L, "anim_type"))
+        self.lbl_anim_speed.setText(tr(L, "anim_speed"))
+        self.lbl_anim_hl.setText(tr(L, "anim_highlight"))
+        self.btn_anim_all.setText(tr(L, "anim_apply_all"))
+        self.lbl_anim_hint.setText(tr(L, "anim_hint"))
+        for cmb, table in ((self.cmb_animation, ANIMATIONS), (self.cmb_anim_in, IN_MOTIONS), (self.cmb_anim_out, OUT_MOTIONS)):
+            for i in range(cmb.count()):
+                km, en = table[cmb.itemData(i)]
+                cmb.setItemText(i, km if L == "km" else en)
+        self.lbl_anim_in.setText(tr(L, "anim_in"))
+        self.lbl_anim_out.setText(tr(L, "anim_out"))
+        self.grp_hook.setTitle(self.hook_panel.t("title"))
+        self.lbl_safe_zone.setText("Safe Zone:")
+        self.btn_fit_safe.setText(tr(L, "btn_fit_safe"))
+        self.btn_fit_safe.setToolTip(tr(L, "fit_safe_tip"))
+        for i in range(1, self.cmb_safe_zone.count()):
+            z = SAFE_ZONES.get(self.cmb_safe_zone.itemData(i))
+            if z:
+                self.cmb_safe_zone.setItemText(i, z.label_km if L == "km" else z.label_en)
+        self.cmb_safe_zone.setItemText(0, "បិទ" if L == "km" else "Off")
+        self._apply_safe_zone_to_preview()
         self.tbl_queue.setHorizontalHeaderLabels(["#", "Video", "Status"])
 
         self.lbl_preview_header.setText(tr(L, "preview_header"))
@@ -1344,7 +1530,35 @@ class MainWindow(QMainWindow):
         self.lbl_start_sec.setText(tr(L, "start_sec"))
         self.lbl_end_sec.setText(tr(L, "end_sec"))
         self.lbl_cap_text.setText(tr(L, "caption_text_label"))
-        self.lbl_presets.setText(tr(L, "presets_label"))
+        self.lbl_presets.setText(tr(L, "gallery_hint"))
+        self.grp_presets.setTitle(tr(L, "gallery_title"))
+        self.chk_style_all.setText(tr(L, "gallery_all"))
+        self.chk_style_all.setToolTip(tr(L, "gallery_all_tip"))
+        self.btn_quick_toggle.setToolTip(tr(L, "quick_toggle_tip"))
+        self.quick_bar.set_texts(
+            tr(L, "quick_title"),
+            {k: tr(L, "quick_" + k) for k in ("font", "color", "effect", "align", "emph")},
+            {k: tr(L, "tip_" + k) for k in (
+                "regular", "italic", "bold", "bold_italic", "fx_outline", "fx_plain", "fx_glow", "fx_shadow",
+                "align_left", "align_center", "align_right", "emph_none", "emph_color", "emph_box",
+            )},
+        )
+        self.lbl_gradient.setText(tr(L, "gradient"))
+        for i in range(self.cmb_gradient.count()):
+            spec = self.cmb_gradient.itemData(i)
+            for g_spec, km, en in TEXT_GRADIENTS:
+                if g_spec == spec:
+                    self.cmb_gradient.setItemText(i, km if L == "km" else en)
+        self.lbl_glow.setText(tr(L, "glow"))
+        self.chk_glow.setText("បើក" if L == "km" else "On")
+        self.lbl_emphasis.setText(tr(L, "emphasis"))
+        self.lbl_emphasis_target.setText(tr(L, "emphasis_target"))
+        self.lbl_emphasis_colors.setText(tr(L, "emphasis_colors"))
+        self.lbl_emphasis_hint.setText(tr(L, "emphasis_hint"))
+        for cmb, table in ((self.cmb_emphasis, EMPHASIS_MODES), (self.cmb_emphasis_target, EMPHASIS_TARGETS)):
+            for i in range(cmb.count()):
+                km, en = table[cmb.itemData(i)]
+                cmb.setItemText(i, km if L == "km" else en)
 
         self.lbl_font.setText(tr(L, "font_label"))
         self.chk_khmer_only.setText(tr(L, "khmer_only"))
@@ -1622,8 +1836,7 @@ class MainWindow(QMainWindow):
         item = self.videos[row]
         self._updating_ui = True
         self.slider_time.setValue(0)
-        self.lbl_time_cur.setText("00:00.0")
-        self.lbl_time_max.setText(format_time_mmss(item.duration))
+        self._update_time_labels()
         self._updating_ui = False
 
         if self.caption_mode == "per_video":
@@ -1666,11 +1879,11 @@ class MainWindow(QMainWindow):
         if self.media_player.source().toLocalFile() != item.path and Path(item.path).is_file():
             self.media_player.setSource(QUrl.fromLocalFile(item.path))
         self._sync_player_audio_speed()
-        dur_ms = self.media_player.duration() or int(item.duration * 1000)
+        src_start, src_end = self._preview_range()
         cur_ms = int(self._current_scrub_seconds() * 1000)
-        if dur_ms > 0 and cur_ms >= dur_ms - 120:
-            cur_ms = 0
-        self.media_player.setPosition(max(0, cur_ms))
+        if cur_ms >= int(src_end * 1000) - 120:
+            cur_ms = int(src_start * 1000)  # restart from the trimmed start
+        self.media_player.setPosition(max(int(src_start * 1000), cur_ms))
         self.media_player.play()
 
     def _stop_preview_playback(self) -> None:
@@ -1695,9 +1908,20 @@ class MainWindow(QMainWindow):
             self._update_play_button_label()
 
     def _on_video_frame_arrived(self, frame: QVideoFrame) -> None:
+        # Keep only the newest frame and handle it once the event loop is free,
+        # so a slow frame never builds a backlog that makes playback stutter.
         if not frame.isValid():
             return
-        if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+        self._pending_video_frame = frame
+        if not getattr(self, "_frame_consume_scheduled", False):
+            self._frame_consume_scheduled = True
+            QTimer.singleShot(0, self._consume_video_frame)
+
+    def _consume_video_frame(self) -> None:
+        self._frame_consume_scheduled = False
+        frame = getattr(self, "_pending_video_frame", None)
+        self._pending_video_frame = None
+        if frame is None or self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
             return
         if not (0 <= self._selected_video_row < len(self.videos)):
             return
@@ -1705,30 +1929,63 @@ class MainWindow(QMainWindow):
         if not img.isNull():
             item = self.videos[self._selected_video_row]
             self.preview_widget.set_video_frame(img, item.width, item.height)
+        if getattr(self, "_preview_dirty", False):
+            self._preview_dirty = False
+            self._refresh_preview()
 
     def _on_media_position_changed(self, pos_ms: int) -> None:
         if self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
             return
         if not (0 <= self._selected_video_row < len(self.videos)):
             return
-        dur_ms = self.media_player.duration() or int(self.videos[self._selected_video_row].duration * 1000)
+        src_start, src_end = self._preview_range()
         t_sec = pos_ms / 1000.0
+        if t_sec >= src_end:
+            # Reached the trimmed end: stop there, like the exported video does.
+            self.media_player.pause()
+            t_sec = src_end
+        span = max(0.001, src_end - src_start)
         self._updating_ui = True
-        if dur_ms > 0:
-            self.slider_time.setValue(min(1000, max(0, int((pos_ms / dur_ms) * 1000))))
-        self.lbl_time_cur.setText(format_time_mmss(t_sec))
+        self.slider_time.setValue(min(1000, max(0, int(((t_sec - src_start) / span) * 1000))))
+        self._update_time_labels()
         self._updating_ui = False
-        self._refresh_preview()
+        # Captions are refreshed together with the next video frame (one repaint, not two)
+        self._preview_dirty = True
+        if not getattr(self, "_frame_consume_scheduled", False):
+            self._frame_consume_scheduled = True
+            QTimer.singleShot(15, self._consume_video_frame)
+
+    def _preview_range(self) -> tuple[float, float]:
+        """Source seconds kept by Trim Start / Trim End for the selected video."""
+        if not (0 <= self._selected_video_row < len(self.videos)):
+            return 0.0, 0.0
+        dur = max(0.0, self.videos[self._selected_video_row].duration)
+        start = min(max(0.0, self.edit.trim_start_sec), dur)
+        end = max(start + 0.1, dur - max(0.0, self.edit.trim_end_cut_sec)) if dur > 0 else start
+        return start, min(end, dur) if dur > 0 else end
 
     def _current_scrub_seconds(self) -> float:
-        if not (0 <= self._selected_video_row < len(self.videos)):
-            return 0.0
-        dur = max(0.0, self.videos[self._selected_video_row].duration)
-        return (self.slider_time.value() / 1000.0) * dur
+        """Source-video time under the scrub slider (the slider covers only the kept part)."""
+        start, end = self._preview_range()
+        return start + (self.slider_time.value() / 1000.0) * max(0.0, end - start)
+
+    def _output_seconds(self, src_t: float) -> float:
+        """Exported-video time for a source time (after trim and speed), used by captions."""
+        start, _end = self._preview_range()
+        return max(0.0, (src_t - start) / max(0.1, self.edit.speed))
+
+    def _update_time_labels(self) -> None:
+        start, end = self._preview_range()
+        cur = format_time_mmss(self._output_seconds(self._current_scrub_seconds()))
+        mx = format_time_mmss(self._output_seconds(end))
+        if self.lbl_time_cur.text() != cur:
+            self.lbl_time_cur.setText(cur)
+        if self.lbl_time_max.text() != mx:
+            self.lbl_time_max.setText(mx)
 
     def _on_scrub_changed(self, _val: int) -> None:
         t = self._current_scrub_seconds()
-        self.lbl_time_cur.setText(format_time_mmss(t))
+        self._update_time_labels()
         self._refresh_preview()
         if not self._updating_ui:
             if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -1827,6 +2084,29 @@ class MainWindow(QMainWindow):
         self.spin_x_pct.setValue(eff.x_pct)
         self.spin_y_pct.setValue(eff.y_pct)
         self.spin_max_w.setValue(eff.max_width_pct)
+        ai = self.cmb_animation.findData(eff.animation)
+        self.cmb_animation.setCurrentIndex(ai if ai >= 0 else 0)
+        self.spin_anim_speed.setValue(eff.anim_speed)
+        for cmb, val in ((self.cmb_anim_in, eff.anim_in), (self.cmb_anim_out, eff.anim_out)):
+            ix = cmb.findData(val)
+            cmb.setCurrentIndex(ix if ix >= 0 else 0)
+        self.btn_highlight_color.set_color(eff.highlight_color)
+        gi = self.cmb_gradient.findData(eff.text_gradient or "")
+        if gi < 0:
+            self.cmb_gradient.addItem("Custom", eff.text_gradient)
+            gi = self.cmb_gradient.count() - 1
+        self.cmb_gradient.setCurrentIndex(gi)
+        self.chk_glow.setChecked(eff.glow_enabled)
+        self.btn_glow_color.set_color(eff.glow_color)
+        for cmb, val in ((self.cmb_emphasis, eff.emphasis), (self.cmb_emphasis_target, eff.emphasis_target)):
+            ix = cmb.findData(val)
+            cmb.setCurrentIndex(ix if ix >= 0 else 0)
+        self.btn_emphasis_color.set_color(eff.emphasis_color)
+        self.btn_emphasis_text_color.set_color(eff.emphasis_text_color)
+        self._update_emphasis_rows(eff.emphasis)
+        self.quick_bar.sync(eff)
+        self.style_gallery.set_font_family(eff.font_family)
+        self.style_strip.gallery.set_font_family(eff.font_family)
         self._updating_ui = was_updating
 
     def _focus_caption_editor(self) -> None:
@@ -1852,6 +2132,7 @@ class MainWindow(QMainWindow):
         if row >= len(segs):
             return
         self._selected_segment_idx = row
+        self._hook_focus = False
         seg = segs[row]
         self._updating_ui = True
         self.spin_seg_start.setValue(seg.start_sec)
@@ -1967,20 +2248,248 @@ class MainWindow(QMainWindow):
         self._refresh_preview()
         self.lbl_status.setText(f"Imported {len(segs)} subtitle segments.")
 
-    # ------------------------------------------------------------------ Style & Video State Sync
-    def _apply_style_preset(self, name: str) -> None:
-        preset = STYLE_PRESETS.get(name, {})
-        segs, _idx, seg = self._current_segment()
-        if len(segs) <= 1 and not seg.style_overrides:
-            for k, v in preset.items():
-                if hasattr(self.style, k):
-                    setattr(self.style, k, v)
+    # ------------------------------------------------------------------ Hook banners & safe zones
+    def _on_hooks_changed(self) -> None:
+        self._hook_focus = bool(self.hook_segments)
+        added = len(self.hook_segments) > self._hook_count
+        self._hook_count = len(self.hook_segments)
+        if added:
+            self._fit_hook_in_safe_zone(len(self.hook_segments) - 1)  # new hook starts inside
+        self._refresh_preview()
+
+    def _fit_hook_in_safe_zone(self, idx: int) -> None:
+        zid = self._safe_zone_id()
+        out_w, out_h = self._preview_output_size()
+        if not zid or not (0 <= idx < len(self.hook_segments)) or not safe_applies_to(out_w, out_h):
+            return
+        h = self.hook_segments[idx]
+        st = resolve_segment_style(self.style, h)
+        box = render_caption_image(h.text.strip() or " ", st, out_w, out_h).box_rect
+        if not safe_is_inside(box, zid, out_w, out_h):
+            new_x, new_y = fit_inside(box, st.x_pct, st.y_pct, zid, out_w, out_h)
+            self.hook_panel.set_position(idx, new_x, new_y)
+
+    def _on_hook_selected(self, idx: int) -> None:
+        self._hook_focus = idx >= 0
+        self._refresh_preview()
+
+    def _safe_zone_id(self) -> str:
+        return str(self.cmb_safe_zone.currentData() or "")
+
+    def _apply_safe_zone_to_preview(self) -> None:
+        zid = self._safe_zone_id()
+        z = SAFE_ZONES.get(zid)
+        label = (z.label_km if self.lang == "km" else z.label_en) if z else ""
+        self.preview_widget.set_safe_zone(zid, label)
+        self.btn_fit_safe.setEnabled(bool(zid))
+
+    def _on_safe_zone_changed(self) -> None:
+        self.app_settings.safe_zone = self._safe_zone_id()
+        save_app_settings(self.app_settings)
+        self._apply_safe_zone_to_preview()
+
+    def _preview_output_size(self) -> tuple[int, int]:
+        src_w, src_h = 1080, 1920
+        if 0 <= self._selected_video_row < len(self.videos):
+            v = self.videos[self._selected_video_row]
+            src_w, src_h = v.width, v.height
+        cw, ch = compute_cropped_dimensions(src_w, src_h, self.edit)
+        return compute_output_dimensions(
+            cw, ch, self.edit.aspect_ratio, self.export.resolution_preset,
+            self.export.custom_width, self.export.custom_height,
+        )
+
+    def _fit_all_layers_in_safe_zone(self) -> None:
+        """Move every hook and caption box of the current video inside the safe zone."""
+        zid = self._safe_zone_id()
+        out_w, out_h = self._preview_output_size()
+        if not zid or not safe_applies_to(out_w, out_h):
+            self.lbl_status.setText(tr(self.lang, "fit_safe_not_vertical"))
+            return
+        moved = 0
+
+        def _fit(seg: CaptionSegment, st: CaptionStyle) -> tuple[float, float] | None:
+            if not seg.text.strip():
+                return None
+            box = render_caption_image(seg.text.strip(), st, out_w, out_h).box_rect
+            if safe_is_inside(box, zid, out_w, out_h):
+                return None
+            return fit_inside(box, st.x_pct, st.y_pct, zid, out_w, out_h)
+
+        for h in self.hook_segments:
+            new = _fit(h, resolve_segment_style(self.style, h))
+            if new:
+                h.x_pct, h.y_pct = new
+                moved += 1
+
+        segs = self._active_segments()
+        if len(segs) == 1 and segs[0].x_pct is None and segs[0].y_pct is None:
+            new = _fit(segs[0], resolve_segment_style(self.style, segs[0]))
+            if new:
+                self.style.x_pct, self.style.y_pct = new
+                moved += 1
         else:
-            for k, v in preset.items():
-                if hasattr(self.style, k) and k not in ("x_pct", "y_pct"):
-                    seg.style_overrides[k] = v
+            for seg in segs:
+                new = _fit(seg, resolve_segment_style(self.style, seg))
+                if new:
+                    seg.x_pct, seg.y_pct = new
+                    moved += 1
+
+        self.hook_panel.set_hooks(self.hook_segments)
+        self._refresh_segments_list()
         self._sync_style_ui_from_segment()
         self._refresh_preview()
+        self.lbl_status.setText(tr(self.lang, "fit_safe_done").format(n=moved))
+
+    # ------------------------------------------------------------------ Auto Captions (speech-to-text)
+    def _update_auto_caption_button(self, running: bool | None = None) -> None:
+        if running is None:
+            running = self._auto_caption_worker is not None and self._auto_caption_worker.isRunning()
+        key = "btn_auto_caption_cancel" if running else "btn_auto_caption"
+        self.btn_auto_caption.setText(tr(self.lang, key))
+        self.btn_auto_caption.setToolTip(tr(self.lang, "auto_caption_tip"))
+
+    def _toggle_auto_caption(self) -> None:
+        if self._auto_caption_worker is not None and self._auto_caption_worker.isRunning():
+            self._auto_caption_worker.request_cancel()
+            return
+        if not self.videos:
+            QMessageBox.information(self, "ONC Caption Studio", tr(self.lang, "auto_caption_no_videos"))
+            return
+        targets = [(i, v) for i, v in enumerate(self.videos) if v.selected]
+        if not targets and 0 <= self._selected_video_row < len(self.videos):
+            targets = [(self._selected_video_row, self.videos[self._selected_video_row])]
+        if not targets:
+            QMessageBox.information(self, "ONC Caption Studio", tr(self.lang, "auto_caption_no_videos"))
+            return
+        has_existing = any(
+            any(s.text.strip() for s in v.custom_segments) and v.custom_segments[0].text != CaptionSegment().text
+            for _i, v in targets
+        )
+        msg = tr(self.lang, "auto_caption_confirm").format(n=len(targets))
+        if has_existing:
+            msg += "\n\n" + tr(self.lang, "auto_caption_replace_warn")
+        if QMessageBox.question(self, "Auto Caption (AI)", msg) != QMessageBox.StandardButton.Yes:
+            return
+
+        self._auto_caption_worker = AutoCaptionWorker(targets, copy.deepcopy(self.edit), parent=self)
+        self._auto_caption_worker.status_update.connect(self.lbl_status.setText)
+        self._auto_caption_worker.video_done.connect(self._on_auto_caption_video_done)
+        self._auto_caption_worker.finished_all.connect(self._on_auto_caption_finished)
+        self._auto_caption_worker.start()
+        self._update_auto_caption_button(running=True)
+
+    def _on_auto_caption_video_done(self, row_idx: int, segs: object) -> None:
+        if not (0 <= row_idx < len(self.videos)) or not isinstance(segs, list) or not segs:
+            return
+        self.videos[row_idx].custom_segments = segs
+        self.videos[row_idx].use_custom_caption = True
+        if not self.radio_per_video.isChecked():
+            self.radio_per_video.setChecked(True)
+        if row_idx == self._selected_video_row:
+            self._selected_segment_idx = 0
+            self._refresh_segments_list()
+            self._refresh_preview()
+        self._refresh_queue_table()
+
+    def _on_auto_caption_finished(self, ok: bool, message: str) -> None:
+        # The worker thread is still winding down when this signal arrives.
+        self._update_auto_caption_button(running=False)
+        if message == "Cancelled":
+            self.lbl_status.setText(tr(self.lang, "auto_caption_cancelled"))
+            return
+        self.lbl_status.setText(message.splitlines()[0] if message else "")
+        if ok:
+            QMessageBox.information(self, "Auto Caption (AI)", tr(self.lang, "auto_caption_done") + "\n\n" + message)
+        else:
+            QMessageBox.warning(self, "Auto Caption (AI)", message)
+
+    # ------------------------------------------------------------------ Style & Video State Sync
+    def _apply_style_preset(self, name: str) -> None:
+        """Gallery / strip click: switch the caption look to a preset."""
+        if name not in STYLE_PRESETS:
+            return
+        self._apply_look_values(preset_values(name))
+        self.style_gallery.set_current(name)
+        self.style_strip.gallery.set_current(name)
+        self.lbl_status.setText(f"{tr(self.lang, 'gallery_applied')} {name}")
+
+    def _apply_look_values(self, vals: dict) -> None:
+        """Set style values on every caption (gallery 'use on all' ticked) or on the selected one."""
+        vals = {k: v for k, v in vals.items() if hasattr(self.style, k) and k not in ("x_pct", "y_pct")}
+        segs, _idx, seg = self._current_segment()
+        to_all = self.chk_style_all.isChecked()
+        if to_all or (len(segs) <= 1 and not seg.style_overrides):
+            for k, v in vals.items():
+                setattr(self.style, k, v)
+            if to_all:
+                for lst in [self.shared_segments] + [v.custom_segments for v in self.videos]:
+                    for s in lst:
+                        for k in vals:
+                            s.style_overrides.pop(k, None)
+        else:
+            for k, v in vals.items():
+                if getattr(self.style, k) == v:
+                    seg.style_overrides.pop(k, None)
+                else:
+                    seg.style_overrides[k] = v
+        for i, s in enumerate(segs):
+            item = self.list_segments.item(i)
+            if item:
+                item.setText(self._format_segment_row(i, s))
+        self._sync_style_ui_from_segment()
+        self._refresh_preview()
+
+    def _current_look(self) -> CaptionStyle:
+        _segs, _idx, seg = self._current_segment()
+        return resolve_segment_style(self.style, seg)
+
+    def _quick_font_variant(self, bold: bool, italic: bool) -> None:
+        self._apply_look_values({"bold": bold, "italic": italic})
+
+    def _quick_color(self, solid: str, gradient: str) -> None:
+        self._apply_look_values({"text_color": solid, "text_gradient": gradient})
+
+    def _quick_effect(self, key: str) -> None:
+        vals = dict(EFFECTS.get(key, {}))
+        if key == "glow":
+            vals["glow_color"] = self._current_look().glow_color
+        self._apply_look_values(vals)
+
+    def _quick_align(self, align: str) -> None:
+        self._apply_look_values({"align": align})
+
+    def _quick_emphasis(self, mode: str) -> None:
+        vals: dict = {"emphasis": mode}
+        cur = self._current_look()
+        if mode == "box" and cur.emphasis != "box":
+            vals.update(emphasis_color="#FFE135", emphasis_text_color="#000000")
+        elif mode == "color" and cur.emphasis != "color":
+            vals["emphasis_color"] = "#39FF14" if cur.text_color.upper() != "#39FF14" else "#FFE135"
+        self._apply_look_values(vals)
+
+    def _update_emphasis_rows(self, mode: str) -> None:
+        on = mode in ("color", "box")
+        self.cmb_emphasis_target.setEnabled(on)
+        self.btn_emphasis_color.setEnabled(on)
+        self.btn_emphasis_text_color.setEnabled(mode == "box")
+
+    def _apply_animation_to_all_captions(self) -> None:
+        """Use the chosen animation for every caption of every video (hooks keep theirs)."""
+        self.style.animation = self.cmb_animation.currentData() or "none"
+        self.style.anim_in = self.cmb_anim_in.currentData() or "none"
+        self.style.anim_out = self.cmb_anim_out.currentData() or "none"
+        self.style.anim_speed = self.spin_anim_speed.value()
+        self.style.highlight_color = self.btn_highlight_color.color()
+        keys = ("animation", "anim_in", "anim_out", "anim_speed", "highlight_color")
+        all_lists = [self.shared_segments] + [v.custom_segments for v in self.videos]
+        for segs in all_lists:
+            for seg in segs:
+                for k in keys:
+                    seg.style_overrides.pop(k, None)
+        self._sync_style_ui_from_segment()
+        self._refresh_preview()
+        self.lbl_status.setText(tr(self.lang, "anim_applied_all"))
 
     def _apply_current_style_to_all_segments(self) -> None:
         segs, _idx, seg = self._current_segment()
@@ -2075,7 +2584,28 @@ class MainWindow(QMainWindow):
             "bg_radius": self.spin_bg_radius.value(),
             "align": self.cmb_align.currentText(),
             "max_width_pct": self.spin_max_w.value(),
+            "animation": self.cmb_animation.currentData() or "none",
+            "anim_in": self.cmb_anim_in.currentData() or "none",
+            "anim_out": self.cmb_anim_out.currentData() or "none",
+            "anim_speed": self.spin_anim_speed.value(),
+            "highlight_color": self.btn_highlight_color.color(),
+            "text_gradient": self.cmb_gradient.currentData() or "",
+            "glow_enabled": self.chk_glow.isChecked(),
+            "glow_color": self.btn_glow_color.color(),
+            "emphasis": self.cmb_emphasis.currentData() or "none",
+            "emphasis_target": self.cmb_emphasis_target.currentData() or "last",
+            "emphasis_color": self.btn_emphasis_color.color(),
+            "emphasis_text_color": self.btn_emphasis_text_color.color(),
         }
+        if self.sender() is self.btn_text_color and vals["text_gradient"]:
+            # picking a solid colour replaces the gradient
+            vals["text_gradient"] = ""
+            self._updating_ui = True
+            self.cmb_gradient.setCurrentIndex(0)
+            self._updating_ui = False
+        self._update_emphasis_rows(vals["emphasis"])
+        self.style_gallery.set_current(None)
+        self.style_strip.gallery.set_current(None)
         xp = self.spin_x_pct.value()
         yp = self.spin_y_pct.value()
 
@@ -2091,7 +2621,12 @@ class MainWindow(QMainWindow):
         else:
             seg.x_pct = xp
             seg.y_pct = yp
-            seg.style_overrides = {k: v for k, v in vals.items() if getattr(self.style, k) != v}
+            # keep overrides that have no control here (e.g. a preset's paddings or shadow offsets)
+            merged = {**seg.style_overrides, **vals}
+            seg.style_overrides = {
+                k: v for k, v in merged.items()
+                if hasattr(self.style, k) and k not in ("x_pct", "y_pct") and getattr(self.style, k) != v
+            }
 
         row_item = self.list_segments.item(idx)
         if row_item:
@@ -2189,6 +2724,12 @@ class MainWindow(QMainWindow):
             self.cmb_exp_aspect.setCurrentIndex(idx_ea)
         self._updating_ui = False
         self._sync_player_audio_speed()
+        trim_key = (self.edit.trim_start_sec, self.edit.trim_end_cut_sec, self.edit.speed)
+        if trim_key != getattr(self, "_last_trim_key", None):
+            self._last_trim_key = trim_key
+            self._update_time_labels()
+            if hasattr(self, "_scrub_timer") and self.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self._scrub_timer.start()  # show the frame at the new trimmed position
         self._refresh_preview()
 
     def _on_export_changed(self) -> None:
@@ -2215,6 +2756,11 @@ class MainWindow(QMainWindow):
         self._refresh_preview()
 
     def _on_preview_layer_selected(self, seg_idx: int) -> None:
+        if seg_idx >= HOOK_LAYER_BASE:
+            self._hook_focus = True
+            self.hook_panel.select(seg_idx - HOOK_LAYER_BASE)
+            return
+        self._hook_focus = False
         segs = self._active_segments()
         if not (0 <= seg_idx < len(segs)):
             return
@@ -2222,6 +2768,10 @@ class MainWindow(QMainWindow):
         self.list_segments.setCurrentRow(seg_idx)
 
     def _on_preview_dragged(self, seg_idx: int, x_pct: float, y_pct: float) -> None:
+        if seg_idx >= HOOK_LAYER_BASE:
+            self._hook_focus = True
+            self.hook_panel.set_position(seg_idx - HOOK_LAYER_BASE, x_pct, y_pct)
+            return
         segs = self._active_segments()
         if not (0 <= seg_idx < len(segs)):
             return
@@ -2268,13 +2818,15 @@ class MainWindow(QMainWindow):
 
     def _refresh_preview(self) -> None:
         segs, active_idx, active_seg = self._current_segment()
-        t_cur = self._current_scrub_seconds()
+        # Caption times are on the exported timeline (after trim & speed), like FFmpeg uses.
+        t_cur = self._output_seconds(self._current_scrub_seconds())
         total_dur = 9999.0
         src_w, src_h = 1080, 1920
         if 0 <= self._selected_video_row < len(self.videos):
             v = self.videos[self._selected_video_row]
             src_w, src_h = v.width, v.height
-            total_dur = v.duration if v.duration > 0 else 9999.0
+            if v.duration > 0:
+                total_dur = self._output_seconds(self._preview_range()[1])
 
         cropped_w, cropped_h = compute_cropped_dimensions(src_w, src_h, self.edit)
         out_w, out_h = compute_output_dimensions(
@@ -2285,24 +2837,53 @@ class MainWindow(QMainWindow):
             self.export.custom_width,
             self.export.custom_height,
         )
-        self.lbl_video_info.setText(f"{out_w} × {out_h}  ({self.edit.aspect_ratio} • {self.export.resolution_preset})")
-        self.lbl_crop_dims.setText(f"ក្រោយ Crop: {cropped_w} × {cropped_h} px" if self.lang == "km" else f"After Crop: {cropped_w} × {cropped_h} px")
-        self.lbl_export_dims.setText(f"ទំហំនាំចេញ: {out_w} × {out_h} px" if self.lang == "km" else f"Export Size: {out_w} × {out_h} px")
+        # setText re-lays out the window, so only touch labels whose text changed
+        for lbl, txt in (
+            (self.lbl_video_info, f"{out_w} × {out_h}  ({self.edit.aspect_ratio} • {self.export.resolution_preset})"),
+            (self.lbl_crop_dims, f"ក្រោយ Crop: {cropped_w} × {cropped_h} px" if self.lang == "km" else f"After Crop: {cropped_w} × {cropped_h} px"),
+            (self.lbl_export_dims, f"ទំហំនាំចេញ: {out_w} × {out_h} px" if self.lang == "km" else f"Export Size: {out_w} × {out_h} px"),
+        ):
+            if lbl.text() != txt:
+                lbl.setText(txt)
 
         # Show all visible caption layers at scrubbed timestamp; when paused also preview active box
-        layers: list[tuple[int, str, CaptionStyle]] = []
+        layers: list[tuple] = []
         included_active = False
+
+        playing_now = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+
+        def _anim_time(seg: CaptionSegment) -> tuple[float, float] | None:
+            # Paused: show captions fully, so they can be read and edited; press Play to see motion.
+            if not playing_now:
+                return None
+            s0, e0 = segment_window(seg, total_dur)
+            return (t_cur - s0, e0 - s0)
+
         for i, s in enumerate(segs):
             if s.is_visible_at(t_cur, total_dur):
-                layers.append((i, s.text, resolve_segment_style(self.style, s)))
+                at = _anim_time(s)
+                layers.append((i, s.text, resolve_segment_style(self.style, s)) + ((at,) if at else ()))
                 if i == active_idx:
                     included_active = True
 
         is_playing = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         if not is_playing and not included_active and active_seg.text.strip():
-            layers.append((active_idx, active_seg.text, resolve_segment_style(self.style, active_seg)))
+            # Editing a caption that is not on screen at this time: show it alone,
+            # so it does not pile up on top of the caption that is really there.
+            layers = [(active_idx, active_seg.text, resolve_segment_style(self.style, active_seg))]
 
-        self.preview_widget.set_state(layers, active_idx, self.edit, self.export)
+        # Hook banners sit above captions; the hook being edited stays visible while paused.
+        hook_idx = self.hook_panel.current_index()
+        for i, h in enumerate(self.hook_segments):
+            show_anyway = self._hook_focus and i == hook_idx and not is_playing
+            if h.text.strip() and h.is_visible_at(t_cur, total_dur):
+                at = _anim_time(h)
+                layers.append((HOOK_LAYER_BASE + i, h.text, resolve_segment_style(self.style, h)) + ((at,) if at else ()))
+            elif h.text.strip() and show_anyway:
+                layers.append((HOOK_LAYER_BASE + i, h.text, resolve_segment_style(self.style, h)))
+
+        sel = HOOK_LAYER_BASE + hook_idx if (self._hook_focus and hook_idx >= 0) else active_idx
+        self.preview_widget.set_state(layers, sel, self.edit, self.export)
 
     # ------------------------------------------------------------------ File Pickers & Templates
     def _browse_watermark(self) -> None:
@@ -2421,6 +3002,7 @@ class MainWindow(QMainWindow):
             name=Path(p).stem,
             caption_mode=self.caption_mode,
             shared_segments=self.shared_segments,
+            hook_segments=self.hook_segments,
             style=self.style,
             edit=self.edit,
             export=self.export,
@@ -2436,6 +3018,9 @@ class MainWindow(QMainWindow):
             tpl = ProjectTemplate.load_json(p)
             self.caption_mode = tpl.caption_mode
             self.shared_segments = tpl.shared_segments
+            self.hook_segments = tpl.hook_segments
+            self._hook_count = len(self.hook_segments)
+            self.hook_panel.set_hooks(self.hook_segments)
             self.style = tpl.style
             self.edit = tpl.edit
             self.export = tpl.export
@@ -2514,6 +3099,7 @@ class MainWindow(QMainWindow):
             edit=copy.deepcopy(self.edit),
             export=copy.deepcopy(self.export),
             parent=self,
+            hook_segments=[copy.deepcopy(h) for h in self.hook_segments if h.text.strip()],
         )
         self._worker.status_message.connect(self.lbl_status.setText)
         self._worker.item_started.connect(self._on_worker_item_started)
@@ -2598,6 +3184,9 @@ class MainWindow(QMainWindow):
         if self._batch_voice_worker is not None and self._batch_voice_worker.isRunning():
             self._batch_voice_worker.request_cancel()
             self._batch_voice_worker.wait(2000)
+        if self._auto_caption_worker is not None and self._auto_caption_worker.isRunning():
+            self._auto_caption_worker.request_cancel()
+            self._auto_caption_worker.wait(2000)
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self._worker.wait(4000)
