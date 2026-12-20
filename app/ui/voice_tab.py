@@ -1036,6 +1036,8 @@ class VoiceCloneTab(QWidget):
             "cfg_value": self.spin_cfg.value(),
             "inference_timesteps": self.spin_steps.value(),
             "vo_volume_pct": self.spin_vo_vol.value(),
+            # Voice Design only: a cloned voice keeps the gender of the recording
+            "expected_gender": "" if use_clone else self._gender,
         }
 
     def _generate_single_voice(self) -> None:
@@ -1060,6 +1062,7 @@ class VoiceCloneTab(QWidget):
             style_prompt=cfg["style_prompt"],
             cfg_value=cfg["cfg_value"],
             inference_timesteps=cfg["inference_timesteps"],
+            expected_gender=cfg.get("expected_gender", ""),
         )
 
         self.btn_generate.setEnabled(False)

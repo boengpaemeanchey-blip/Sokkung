@@ -1,7 +1,7 @@
 ; Inno Setup Script for ONC Caption Studio
 
 #define MyAppName "ONC Caption Studio"
-#define MyAppVersion "1.0.9"
+#define MyAppVersion "1.0.10"
 #define MyAppPublisher "Sokkong-សុខគង់"
 #define MyAppExeName "ONC_Caption_Studio.exe"
 
@@ -11,9 +11,9 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} (ជំនាន់ទី{#MyAppVersion} by {#MyAppPublisher})
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.0.9.0
+VersionInfoVersion=1.0.10.0
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription=ONC Caption Studio - ជំនាន់ទី1.0.9 by Sokkong-សុខគង់
+VersionInfoDescription=ONC Caption Studio - ជំនាន់ទី1.0.10 by Sokkong-សុខគង់
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes

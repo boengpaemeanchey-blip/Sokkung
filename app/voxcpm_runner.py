@@ -96,7 +96,18 @@ def _load_model(model_id: str, load_denoiser: bool, optimize: bool = False):
     return model, int(sr)
 
 
-def _generate_one(model, sample_rate: int, job: dict) -> str:
+GENDER_RETRIES = 2  # extra tries when a Voice Design result doesn't sound like the chosen gender
+
+
+def _gender_checker():
+    try:
+        from voice_pitch import gender_mismatch, median_pitch_hz  # same folder as this script
+    except Exception:
+        return None
+    return lambda wav, sr, gender: gender_mismatch(median_pitch_hz(wav, sr), gender)
+
+
+def _generate_one(model, sample_rate: int, job: dict, index: int = 0) -> str:
     import soundfile as sf
 
     text = str(job.get("text", "")).strip()
@@ -144,7 +155,27 @@ def _generate_one(model, sample_rate: int, job: dict) -> str:
         kwargs["prompt_wav_path"] = prompt_wav
         kwargs["prompt_text"] = prompt_text
 
-    wav = model.generate(**kwargs)
+    # Voice Design picks a random voice each time and doesn't always follow the gender in the prompt:
+    # check the pitch and try again (keeping the closest result) instead of handing back the wrong voice.
+    gender = str(job.get("expected_gender") or "").strip().lower()
+    check = _gender_checker() if gender in ("male", "female") and not ref_wav and not prompt_wav else None
+    tries = 1 + (GENDER_RETRIES if check else 0)
+    wav, best_miss = None, None
+    for attempt in range(tries):
+        out = model.generate(**kwargs)
+        if check is None:
+            wav = out
+            break
+        try:
+            miss = float(check(out, sample_rate, gender))
+        except Exception:
+            miss = 0.0
+        if best_miss is None or miss < best_miss:
+            wav, best_miss = out, miss
+        if miss <= 0.0:
+            break
+        if attempt + 1 < tries:
+            _emit({"status": "retry_gender", "index": index, "attempt": attempt + 2, "tries": tries, "gender": gender})
     out_path = Path(out_wav)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(out_path), wav, sample_rate)
@@ -168,7 +199,7 @@ def run_job_file(job_path: str) -> int:
     total = max(1, len(items))
     for idx, item in enumerate(items):
         _emit({"status": "generating", "index": idx, "total": total})
-        out = _generate_one(model, sr, item)
+        out = _generate_one(model, sr, item, idx)
         results.append({"index": idx, "output_wav": out, "tag": item.get("tag")})
 
     _emit({"status": "done", "results": results})

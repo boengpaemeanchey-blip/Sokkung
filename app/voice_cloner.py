@@ -101,6 +101,7 @@ class VoiceJobItem:
     inference_timesteps: int = 10
     denoise: bool = False
     tag: str = ""
+    expected_gender: str = ""  # "male" / "female" for Voice Design: redo results that sound like the other one
 
 
 VOICE_STYLE_PRESETS: list[dict[str, object]] = [
@@ -638,6 +639,7 @@ class VoiceCloneWorker(QThread):
                     "inference_timesteps": it.inference_timesteps,
                     "denoise": it.denoise,
                     "tag": it.tag,
+                    "expected_gender": it.expected_gender,
                 }
                 for it in self.items
             ],
@@ -676,6 +678,11 @@ class VoiceCloneWorker(QThread):
                             idx = int(ev.get("index", 0)) + 1
                             tot = int(ev.get("total", 1))
                             self.status_update.emit(f"Generating voice ({idx}/{tot})...")
+                        elif st == "retry_gender":
+                            g = "ស្រី" if ev.get("gender") == "female" else "ប្រុស"
+                            self.status_update.emit(
+                                f"សម្លេងចេញមិនដូចសម្លេង{g} កំពុងបង្កើតម្ដងទៀត ({ev.get('attempt', 2)}/{ev.get('tries', 3)})..."
+                            )
                         elif st == "done":
                             results = ev.get("results", [])
                         elif st == "error":

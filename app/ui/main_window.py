@@ -279,6 +279,19 @@ class MainWindow(QMainWindow):
         self.media_player.positionChanged.connect(self._on_media_position_changed)
         self.media_player.playbackStateChanged.connect(self._on_playback_state_changed)
         self.media_player.mediaStatusChanged.connect(self._on_media_status_changed)
+        # Voiceover (e.g. a cloned voice) and background music play beside the video in the
+        # preview, timed like the export: both start at output time 0, the music loops.
+        self.vo_player = QMediaPlayer(self)
+        self.vo_audio = QAudioOutput(self)
+        self.vo_player.setAudioOutput(self.vo_audio)
+        self.bgm_player = QMediaPlayer(self)
+        self.bgm_audio = QAudioOutput(self)
+        self.bgm_player.setAudioOutput(self.bgm_audio)
+        self.bgm_player.setLoops(QMediaPlayer.Loops.Infinite)
+        self._extra_check_ms = 0
+        self.media_player.playbackStateChanged.connect(self._sync_extra_audio_state)
+        self.vo_player.mediaStatusChanged.connect(self._on_extra_media_status)
+        self.bgm_player.mediaStatusChanged.connect(self._on_extra_media_status)
 
         self._build_ui()
         self._shortcut_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
@@ -1858,6 +1871,87 @@ class MainWindow(QMainWindow):
         self.media_player.setPlaybackRate(max(0.5, min(2.0, self.edit.speed)))
         vol = 0.0 if self._is_muted else max(0.0, min(1.0, self.edit.volume_pct / 100.0))
         self.audio_output.setVolume(vol)
+        self._update_extra_audio_sources()
+
+    # ------------------------------------------------------------------ Voiceover & BGM in the preview
+    def _preview_voiceover_path(self) -> str:
+        """Voiceover the export would use for the selected video (its own clone first)."""
+        item = self.videos[self._selected_video_row] if 0 <= self._selected_video_row < len(self.videos) else None
+        path = (item.custom_voiceover_path if item else "") or self.edit.voiceover_path
+        return path if path and Path(path).is_file() else ""
+
+    def _preview_bgm_path(self) -> str:
+        path = self.edit.bgm_path
+        return path if path and Path(path).is_file() else ""
+
+    def _update_extra_audio_sources(self) -> bool:
+        """Point the voiceover / music players at the current files and volumes. True if a file changed."""
+        if not hasattr(self, "vo_player"):
+            return False
+        changed = False
+        for player, path in ((self.vo_player, self._preview_voiceover_path()), (self.bgm_player, self._preview_bgm_path())):
+            if player.source().toLocalFile() != path:
+                player.stop()
+                player.setSource(QUrl.fromLocalFile(path) if path else QUrl())
+                changed = True
+        # QAudioOutput can't amplify: levels above 100% play at 100% in the preview
+        self.vo_audio.setVolume(0.0 if self._is_muted else max(0.0, min(1.0, self.edit.voiceover_volume_pct / 100.0)))
+        self.bgm_audio.setVolume(0.0 if self._is_muted else max(0.0, min(1.0, self.edit.bgm_volume_pct / 100.0)))
+        if changed and self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._seek_extra_audio(force=True)
+        return changed
+
+    @staticmethod
+    def extra_audio_target(t_out_ms: int, dur_ms: int, loop: bool) -> int | None:
+        """Position (ms) a voiceover / music track should be at for output time t_out_ms.
+
+        None means the track has finished there (a voiceover shorter than the video).
+        """
+        t_out_ms = max(0, int(t_out_ms))
+        if dur_ms <= 0:
+            return t_out_ms
+        if loop:
+            return t_out_ms % dur_ms
+        return t_out_ms if t_out_ms < dur_ms - 30 else None
+
+    def _seek_extra_audio(self, force: bool = False) -> None:
+        playing = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        t_out_ms = int(self._output_seconds(self.media_player.position() / 1000.0) * 1000)
+        for player, loop in ((self.vo_player, False), (self.bgm_player, True)):
+            if player.source().isEmpty():
+                continue
+            if not playing:
+                player.pause()
+                continue
+            target = self.extra_audio_target(t_out_ms, player.duration(), loop)
+            if target is None:
+                if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    player.pause()
+                continue
+            is_playing = player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            if force or not is_playing or abs(player.position() - target) > 300:
+                player.setPosition(target)
+                player.play()
+
+    def _sync_extra_audio_state(self, *_args) -> None:
+        """Start / stop the voiceover and music together with the video."""
+        if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._update_extra_audio_sources()
+            self._seek_extra_audio(force=True)
+        else:
+            self.vo_player.pause()
+            self.bgm_player.pause()
+
+    def _on_extra_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
+        # a file that just finished loading can only now jump to the right time
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self._seek_extra_audio()
+
+    def _release_extra_audio(self) -> None:
+        for player in (self.vo_player, self.bgm_player):
+            player.stop()
+            player.setSource(QUrl())
 
     def _update_play_button_label(self) -> None:
         playing = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
@@ -1944,6 +2038,9 @@ class MainWindow(QMainWindow):
             # Reached the trimmed end: stop there, like the exported video does.
             self.media_player.pause()
             t_sec = src_end
+        elif abs(pos_ms - self._extra_check_ms) >= 1000:
+            self._extra_check_ms = pos_ms
+            self._seek_extra_audio()  # keep the voiceover / music in step with the video
         span = max(0.001, src_end - src_start)
         self._updating_ui = True
         self.slider_time.setValue(min(1000, max(0, int(((t_sec - src_start) / span) * 1000))))
@@ -1990,6 +2087,7 @@ class MainWindow(QMainWindow):
         if not self._updating_ui:
             if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self.media_player.setPosition(int(t * 1000))
+                self._seek_extra_audio(force=True)
             else:
                 self._scrub_timer.start()
 
@@ -2916,6 +3014,7 @@ class MainWindow(QMainWindow):
         self.edit.voiceover_path = wav_path
         self.edit.voiceover_volume_pct = vol_pct
         self._sync_ui_from_state()
+        self._update_extra_audio_sources()  # hear it in the preview straight away
         self.lbl_status.setText(f"បានដាក់សម្លេង Voiceover: {Path(wav_path).name}")
 
     def _start_batch_voice_clone(self, cfg: dict) -> None:
@@ -2947,6 +3046,7 @@ class MainWindow(QMainWindow):
                     cfg_value=cfg["cfg_value"],
                     inference_timesteps=cfg["inference_timesteps"],
                     tag=str(idx),
+                    expected_gender=cfg.get("expected_gender", ""),
                 )
             )
         if not jobs:
@@ -2983,6 +3083,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 continue
         self._refresh_queue_table()
+        self._update_extra_audio_sources()
         msg = f"បាន Clone សម្លេងខ្មែរចូល {assigned} វីដេអូរួចរាល់! អាចចុច Export បានភ្លាម។"
         self.voice_tab.lbl_gen_status.setText(msg)
         self.lbl_status.setText(msg)
@@ -3059,6 +3160,7 @@ class MainWindow(QMainWindow):
         # Release media player lock before FFmpeg batch export
         self.media_player.stop()
         self.media_player.setSource(QUrl())
+        self._release_extra_audio()
 
         if mode == "current":
             row = self._selected_video_row if 0 <= self._selected_video_row < len(self.videos) else 0
@@ -3180,6 +3282,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.media_player.stop()
         self.media_player.setSource(QUrl())
+        self._release_extra_audio()
         self.voice_tab.shutdown()
         if self._batch_voice_worker is not None and self._batch_voice_worker.isRunning():
             self._batch_voice_worker.request_cancel()

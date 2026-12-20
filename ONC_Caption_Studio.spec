@@ -15,6 +15,7 @@ a = Analysis(
         ('assets', 'assets'),
         ('app/voxcpm_runner.py', 'app'),
         ('app/asr_runner.py', 'app'),
+        ('app/voice_pitch.py', 'app'),  # loaded by voxcpm_runner.py inside the AI environment
     ],
     hiddenimports=[],
     hookspath=[],
