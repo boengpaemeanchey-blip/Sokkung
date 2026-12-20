@@ -19,7 +19,7 @@ from PySide6.QtCore import QThread, Signal
 from app.caption_animation import split_spoken_syllables, split_units
 from app.ffmpeg_utils import _subprocess_kwargs, resolve_binary
 from app.models import CaptionSegment, VideoEditSettings, VideoItem
-from app.voice_cloner import _app_root, get_hf_home_dir, get_voxcpm_python
+from app.voice_cloner import _app_root, explain_cuda_error, get_hf_home_dir, get_voxcpm_python
 
 # Whisper-small fine-tuned for Khmer (MIT licence, ~1 GB download on first use).
 AUTO_CAPTION_MODEL_ID = "Thareah/Tha-ASR"
@@ -253,7 +253,7 @@ class AutoCaptionWorker(QThread):
             if self._cancelled:
                 raise InterruptedError
             if ret != 0 or last_err:
-                self.finished_all.emit(False, last_err or "\n".join(tail[-12:]) or f"ASR exited ({ret})")
+                self.finished_all.emit(False, explain_cuda_error(last_err or "\n".join(tail[-12:]) or f"ASR exited ({ret})"))
                 return
             msg = f"{done_count} video(s) captioned."
             if errors:

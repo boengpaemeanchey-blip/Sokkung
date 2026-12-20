@@ -23,6 +23,35 @@ def _emit(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
+def _gpu_usable(torch) -> tuple[bool, str]:
+    """(True, GPU name) if this PyTorch build can run kernels on the GPU, else (False, reason).
+
+    A PyTorch build without kernels for the GPU generation (e.g. CUDA 12.6 builds
+    on an RTX 50 card) reports CUDA as available but every kernel fails with
+    "no kernel image is available for execution on the device".
+    """
+    if os.environ.get("ONC_FORCE_CPU") == "1":
+        return False, "CPU mode"
+    if not torch.cuda.is_available():
+        return False, "no CUDA GPU"
+    name, sm = "GPU", ""
+    try:
+        name = torch.cuda.get_device_name(0)
+        maj, mi = torch.cuda.get_device_capability(0)
+        sm = f"sm_{maj}{mi}"
+        x = torch.ones(16, device="cuda")
+        if float((x * 2).sum().item()) != 32.0:
+            raise RuntimeError("wrong result")
+        return True, name
+    except Exception as exc:
+        first = (str(exc).strip().splitlines() or [repr(exc)])[0][:160]
+        return False, f"{name} {sm} not supported by PyTorch {torch.__version__} (CUDA {torch.version.cuda}): {first}"
+
+
+def _force_cpu(torch) -> None:
+    """Keep every library on the CPU from here on (the GPU can't run this PyTorch build)."""
+    torch.cuda.is_available = lambda: False
+
 
 def plan_chunks(
     intervals: list[tuple[float, float]],
@@ -67,10 +96,18 @@ def _load_model(model_id: str):
     import torch
     from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-    use_cuda = torch.cuda.is_available()
+    use_cuda, info = _gpu_usable(torch)
+    if not use_cuda and torch.cuda.is_available():
+        _force_cpu(torch)
+        _emit({
+            "status": "loading",
+            "gpu_warning": True,
+            "message": f"GPU can't be used ({info}). Using CPU (slower). "
+                       "Click '🛠 ជួសជុល GPU' in the Voice tab to install the PyTorch build for this GPU.",
+        })
     device = "cuda" if use_cuda else "cpu"
     dtype = torch.float16 if use_cuda else torch.float32
-    where = f"GPU ({torch.cuda.get_device_name(0)})" if use_cuda else "CPU"
+    where = f"GPU ({info})" if use_cuda else "CPU"
     _emit({"status": "loading", "message": f"Loading {model_id} on {where}..."})
 
     cache_dir = os.environ.get("HUGGINGFACE_HUB_CACHE") or None

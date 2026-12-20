@@ -20,32 +20,75 @@ def _emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+def _gpu_usable(torch) -> tuple[bool, str]:
+    """(True, GPU name) if this PyTorch build can run kernels on the GPU, else (False, reason).
+
+    A PyTorch build without kernels for the GPU generation (e.g. CUDA 12.6 builds
+    on an RTX 50 card) reports CUDA as available but every kernel fails with
+    "no kernel image is available for execution on the device".
+    """
+    if os.environ.get("ONC_FORCE_CPU") == "1":
+        return False, "CPU mode"
+    if not torch.cuda.is_available():
+        return False, "no CUDA GPU"
+    name, sm = "GPU", ""
+    try:
+        name = torch.cuda.get_device_name(0)
+        maj, mi = torch.cuda.get_device_capability(0)
+        sm = f"sm_{maj}{mi}"
+        x = torch.ones(16, device="cuda")
+        if float((x * 2).sum().item()) != 32.0:
+            raise RuntimeError("wrong result")
+        return True, name
+    except Exception as exc:
+        first = (str(exc).strip().splitlines() or [repr(exc)])[0][:160]
+        return False, f"{name} {sm} not supported by PyTorch {torch.__version__} (CUDA {torch.version.cuda}): {first}"
+
+
+def _force_cpu(torch) -> None:
+    """Keep every library on the CPU from here on (the GPU can't run this PyTorch build)."""
+    torch.cuda.is_available = lambda: False
+
+
 def _load_model(model_id: str, load_denoiser: bool, optimize: bool = False):
     import torch
+
+    gpu_ok, info = _gpu_usable(torch)
+    extra: dict = {}
+    if gpu_ok:
+        _emit({"status": "loading", "message": f"Loading {model_id} on GPU ({info})..."})
+    elif torch.cuda.is_available():
+        _force_cpu(torch)
+        extra["device"] = "cpu"
+        _emit({
+            "status": "loading",
+            "gpu_warning": True,
+            "message": f"GPU can't be used ({info}). Using CPU, which is much slower. "
+                       "Click '🛠 ជួសជុល GPU' in the Voice tab to install the PyTorch build for this GPU.",
+        })
+    else:
+        _emit({"status": "loading", "message": f"Loading {model_id} on CPU ({info})..."})
+
     from voxcpm import VoxCPM
 
-    if torch.cuda.is_available():
-        _emit({"status": "loading", "message": f"Loading {model_id} on GPU ({torch.cuda.get_device_name(0)})..."})
-    else:
-        _emit({"status": "loading", "message": f"Loading {model_id} on CPU (no CUDA GPU detected)..."})
-
     cache_dir = os.environ.get("HUGGINGFACE_HUB_CACHE") or None
+
+    def _load(opt: bool):
+        kwargs = dict(load_denoiser=load_denoiser, cache_dir=cache_dir, optimize=opt, **extra)
+        try:
+            return VoxCPM.from_pretrained(model_id, **kwargs)
+        except TypeError:
+            if "device" not in kwargs:
+                raise
+            kwargs.pop("device")  # older voxcpm without a device option: the CPU patch above applies
+            return VoxCPM.from_pretrained(model_id, **kwargs)
+
     try:
-        model = VoxCPM.from_pretrained(
-            model_id,
-            load_denoiser=load_denoiser,
-            cache_dir=cache_dir,
-            optimize=optimize,
-        )
+        model = _load(optimize)
     except Exception:
         if optimize:
             _emit({"status": "loading", "message": "torch.compile optimization unavailable, retrying with optimize=False..."})
-            model = VoxCPM.from_pretrained(
-                model_id,
-                load_denoiser=load_denoiser,
-                cache_dir=cache_dir,
-                optimize=False,
-            )
+            model = _load(False)
         else:
             raise
     sr = getattr(getattr(model, "tts_model", None), "sample_rate", 48000)

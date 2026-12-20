@@ -54,10 +54,12 @@ from PySide6.QtWidgets import (
 from app.ui.theme import build_dark_palette
 from app.voice_cloner import (
     VOICE_STYLE_PRESETS,
+    GpuProbeWorker,
     VoiceCloneWorker,
     VoiceJobItem,
     VoxCpmInstallWorker,
     get_voice_sample_path,
+    gpu_needs_repair,
     is_voxcpm_installed,
     resolve_voice_style_prompt,
 )
@@ -429,6 +431,7 @@ class VoiceCloneTab(QWidget):
         self._rec_seconds: int = 0
 
         self._install_worker: VoxCpmInstallWorker | None = None
+        self._gpu_probe: GpuProbeWorker | None = None
         self._clone_worker: VoiceCloneWorker | None = None
 
         # Audio playback for reference, preview samples & generated clips
@@ -504,11 +507,20 @@ class VoiceCloneTab(QWidget):
         eng_btns = QHBoxLayout()
         self.btn_install_ai = QPushButton("ដំឡើង VoxCPM2 AI")
         self.btn_install_ai.setObjectName("InfoBtn")
-        self.btn_install_ai.clicked.connect(self._install_voxcpm)
+        self.btn_install_ai.clicked.connect(lambda: self._install_voxcpm(False))
         self.btn_recheck_ai = QPushButton("ពិនិត្យម្ដងទៀត")
         self.btn_recheck_ai.setObjectName("PresetBtn")
         self.btn_recheck_ai.clicked.connect(self.refresh_engine_status)
+        self.btn_repair_gpu = QPushButton("🛠 ជួសជុល GPU")
+        self.btn_repair_gpu.setObjectName("TealSoftBtn")
+        self.btn_repair_gpu.setToolTip(
+            "ដំឡើង PyTorch ឡើងវិញ តាមជំនាន់ GPU របស់កុំព្យូទ័រនេះ (ឧ. RTX 50 ត្រូវការ CUDA 13)។ "
+            "Model សំឡេងដែលបានទាញយករួច មិនបាត់ទេ។"
+        )
+        self.btn_repair_gpu.clicked.connect(self._repair_gpu)
+        self.btn_repair_gpu.setVisible(False)
         eng_btns.addWidget(self.btn_install_ai)
+        eng_btns.addWidget(self.btn_repair_gpu)
         eng_btns.addWidget(self.btn_recheck_ai)
         elay.addLayout(eng_btns)
         lay.addWidget(card_eng)
@@ -733,10 +745,11 @@ class VoiceCloneTab(QWidget):
     def refresh_engine_status(self) -> None:
         if is_voxcpm_installed():
             self.lbl_engine_status.setStyleSheet("color: #34d399;")
-            self.lbl_engine_status.setText("VoxCPM2 AI Engine រួចរាល់ (អាច Clone សម្លេងខ្មែរបាន!)")
+            self.lbl_engine_status.setText("VoxCPM2 AI Engine រួចរាល់ (អាច Clone សម្លេងខ្មែរបាន!) — កំពុងពិនិត្យ GPU...")
             self.btn_install_ai.setEnabled(False)
             self.btn_generate.setEnabled(True)
             self.btn_batch_clone.setEnabled(True)
+            self._start_gpu_probe()
         else:
             self.lbl_engine_status.setStyleSheet("color: #fbbf24;")
             self.lbl_engine_status.setText("មិនទាន់បានដំឡើង VoxCPM2 AI Engine ទេ — សូមចុច 'ដំឡើង VoxCPM2 AI'")
@@ -744,18 +757,58 @@ class VoiceCloneTab(QWidget):
             self.btn_generate.setEnabled(False)
             self.btn_batch_clone.setEnabled(False)
 
-    def _install_voxcpm(self) -> None:
+    def _start_gpu_probe(self) -> None:
+        if self._gpu_probe and self._gpu_probe.isRunning():
+            return
+        self._gpu_probe = GpuProbeWorker(self)
+        self._gpu_probe.probed.connect(self._on_gpu_probed)
+        self._gpu_probe.start()
+
+    def _on_gpu_probed(self, probe: dict, gpus: list) -> None:
+        if self._install_worker and self._install_worker.isRunning():
+            return
+        if probe.get("ok"):
+            self.lbl_engine_status.setStyleSheet("color: #34d399;")
+            self.lbl_engine_status.setText(
+                f"VoxCPM2 AI Engine រួចរាល់ — ដំណើរការលើ GPU: {probe.get('gpu', 'NVIDIA')} ✓"
+            )
+            self.btn_repair_gpu.setVisible(False)
+        elif gpu_needs_repair(probe, gpus):
+            gpu = probe.get("gpu") or (gpus[0].name if gpus else "NVIDIA GPU")
+            cap = f" (sm_{probe['cap'].replace('.', '')})" if probe.get("cap") else ""
+            self.lbl_engine_status.setStyleSheet("color: #fbbf24;")
+            self.lbl_engine_status.setText(
+                f"⚠ GPU {gpu}{cap} មិនត្រូវនឹង PyTorch ដែលបានដំឡើង (CUDA {probe.get('cuda') or 'CPU'}) "
+                "ដូច្នេះ AI កំពុងប្រើ CPU (យឺតខ្លាំង)។ ចុច '🛠 ជួសជុល GPU' ដើម្បីដំឡើង PyTorch ដែលត្រូវនឹង GPU នេះ "
+                "(ទាញយកប្រហែល 2-3 GB)។"
+            )
+            self.btn_repair_gpu.setVisible(True)
+        else:
+            self.lbl_engine_status.setStyleSheet("color: #34d399;")
+            self.lbl_engine_status.setText("VoxCPM2 AI Engine រួចរាល់ — ដំណើរការលើ CPU (គ្មាន GPU NVIDIA)")
+            self.btn_repair_gpu.setVisible(False)
+
+    def _repair_gpu(self) -> None:
+        if self._install_worker and self._install_worker.isRunning():
+            return
+        self._install_voxcpm(repair=True)
+
+    def _install_voxcpm(self, repair: bool = False) -> None:
         if self._install_worker and self._install_worker.isRunning():
             return
         self.btn_install_ai.setEnabled(False)
+        self.btn_repair_gpu.setEnabled(False)
         self.lbl_engine_status.setStyleSheet("color: #38bdf8;")
-        self.lbl_engine_status.setText("កំពុងដំឡើង PyTorch CUDA និង VoxCPM2...")
-        self._install_worker = VoxCpmInstallWorker(self)
+        self.lbl_engine_status.setText(
+            "កំពុងដំឡើង PyTorch ដែលត្រូវនឹង GPU នេះ..." if repair else "កំពុងដំឡើង PyTorch CUDA និង VoxCPM2..."
+        )
+        self._install_worker = VoxCpmInstallWorker(self, repair=repair)
         self._install_worker.log_line.connect(lambda msg: self.lbl_engine_status.setText(msg[-110:]))
         self._install_worker.finished_install.connect(self._on_install_done)
         self._install_worker.start()
 
     def _on_install_done(self, ok: bool, msg: str) -> None:
+        self.btn_repair_gpu.setEnabled(True)
         self.refresh_engine_status()
         if ok:
             QMessageBox.information(self, "VoxCPM2 AI", msg)

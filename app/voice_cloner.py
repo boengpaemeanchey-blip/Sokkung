@@ -300,11 +300,203 @@ def get_voice_sample_path(style_id: str, gender: str = "male") -> Path | None:
     return None
 
 
+# ---------------------------------------------------------------------- GPU / PyTorch build
+TORCH_INDEX = "https://download.pytorch.org/whl/{tag}"
+
+
+@dataclass
+class NvidiaGpu:
+    name: str
+    compute_cap: float | None  # e.g. 12.0 for RTX 50 (Blackwell), 8.6 for RTX 30; None if the driver can't say
+    driver: str
+
+
+@dataclass
+class TorchBuild:
+    """Which PyTorch wheel index fits this PC's GPU."""
+
+    tag: str  # "cu130", "cu128", "cu126" or "cpu"
+    reason: str
+    below: str | None = None  # newest torch with this build is older than this version (e.g. "2.12")
+
+    @property
+    def index_url(self) -> str:
+        return TORCH_INDEX.format(tag=self.tag)
+
+    def requirements(self) -> list[str]:
+        if self.below:
+            return [f"torch<{self.below}", f"torchaudio<{self.below}"]
+        return ["torch", "torchaudio"]
+
+
+def _driver_major(driver: str) -> int:
+    try:
+        return int(str(driver).strip().split(".")[0])
+    except (ValueError, IndexError):
+        return 0
+
+
+def parse_nvidia_smi(text: str) -> list[NvidiaGpu]:
+    """Parse `nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader` output."""
+    gpus: list[NvidiaGpu] = []
+    for line in (text or "").splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        if len(parts) >= 3:
+            name, cap_s, drv = parts[0], parts[1], parts[2]
+        else:
+            name, cap_s, drv = parts[0], "", parts[1]
+        try:
+            cap = float(cap_s)
+        except ValueError:
+            cap = None
+        gpus.append(NvidiaGpu(name, cap, drv))
+    return gpus
+
+
+def query_nvidia_gpus() -> list[NvidiaGpu]:
+    """NVIDIA GPUs on this PC (empty if there is none or no NVIDIA driver)."""
+    for fields in ("name,compute_cap,driver_version", "name,driver_version"):
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=10, **_subprocess_kwargs(),
+            )
+        except Exception:
+            return []
+        if r.returncode == 0 and r.stdout.strip():
+            return parse_nvidia_smi(r.stdout)
+    return []
+
+
+def choose_torch_build(gpus: list[NvidiaGpu]) -> TorchBuild:
+    """Pick the PyTorch build whose GPU kernels include this GPU generation.
+
+    CUDA 12.6 builds stop at Hopper (sm_90): an RTX 50 card (Blackwell, sm_120)
+    then fails with "no kernel image is available for execution on the device".
+    CUDA 13 builds cover Turing (RTX 20) to Blackwell but need NVIDIA driver 580+.
+    Maxwell / Pascal / Volta (GTX 900 / 10, Titan V) are only in the CUDA 12.6 builds.
+    """
+    if not gpus:
+        return TorchBuild("cpu", "No NVIDIA GPU found: installing PyTorch for CPU.")
+    g = max(gpus, key=lambda x: x.compute_cap or 0.0)
+    drv = _driver_major(g.driver)
+    if g.compute_cap is None:
+        return TorchBuild("cu126", f"{g.name}: GPU generation unknown (old driver), installing PyTorch CUDA 12.6.")
+    sm = f"sm_{int(round(g.compute_cap * 10))}"
+    if g.compute_cap < 5.0:
+        return TorchBuild("cpu", f"{g.name} ({sm}) is too old for PyTorch GPU builds: installing PyTorch for CPU.")
+    if g.compute_cap >= 10.0:
+        if drv >= 580:
+            return TorchBuild("cu130", f"{g.name} ({sm}, Blackwell) detected: installing PyTorch CUDA 13.0.")
+        return TorchBuild(
+            "cu128",
+            f"{g.name} ({sm}, Blackwell) with driver {g.driver}: installing PyTorch CUDA 12.8 "
+            "(update the NVIDIA driver to 580+ for the newest builds).",
+            below="2.12",
+        )
+    if g.compute_cap < 7.5:
+        return TorchBuild("cu126", f"{g.name} ({sm}) detected: installing PyTorch CUDA 12.6 (last builds for this GPU).", below="2.15")
+    if drv >= 580:
+        return TorchBuild("cu130", f"{g.name} ({sm}) detected: installing PyTorch CUDA 13.0.")
+    return TorchBuild("cu126", f"{g.name} ({sm}) with driver {g.driver}: installing PyTorch CUDA 12.6.", below="2.15")
+
+
+_PROBE_SCRIPT = r"""
+import json
+r = {"ok": False}
+try:
+    import torch
+    r["torch"] = torch.__version__
+    r["cuda"] = torch.version.cuda
+    r["available"] = bool(torch.cuda.is_available())
+    try:
+        r["archs"] = list(torch.cuda.get_arch_list())
+    except Exception:
+        r["archs"] = []
+    if r["available"]:
+        r["gpu"] = torch.cuda.get_device_name(0)
+        maj, mi = torch.cuda.get_device_capability(0)
+        r["cap"] = "%d.%d" % (maj, mi)
+        try:
+            x = torch.ones(16, device="cuda")
+            r["ok"] = float((x * 2).sum().item()) == 32.0
+        except Exception as exc:
+            r["error"] = str(exc).strip().splitlines()[0][:300]
+except Exception as exc:
+    r["error"] = str(exc).strip().splitlines()[0][:300] if str(exc).strip() else repr(exc)
+print("PROBE" + json.dumps(r))
+"""
+
+
+def probe_ai_gpu(py: Path | None = None) -> dict:
+    """Ask the AI environment's PyTorch whether it can really run on this PC's GPU.
+
+    Returns keys: ok (GPU kernels run), available (CUDA visible), gpu, cap, torch,
+    cuda, archs, error. Empty dict if the AI environment can't be started.
+    """
+    py = py or get_voxcpm_python()
+    if py is None:
+        return {}
+    try:
+        r = subprocess.run(
+            [str(py), "-c", _PROBE_SCRIPT], capture_output=True, text=True, timeout=90, **_subprocess_kwargs()
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("PROBE"):
+            try:
+                return json.loads(line[5:])
+            except json.JSONDecodeError:
+                break
+    return {"ok": False, "error": (r.stderr or r.stdout or "").strip()[-300:]}
+
+
+def gpu_needs_repair(probe: dict, gpus: list[NvidiaGpu]) -> bool:
+    """True when this PC has a usable NVIDIA GPU but the installed PyTorch can't use it."""
+    if not probe or probe.get("ok"):
+        return False
+    if probe.get("available"):
+        return True  # CUDA is visible but kernels fail: wrong build for this GPU generation
+    return bool(gpus) and choose_torch_build(gpus).tag != "cpu" and not str(probe.get("cuda") or "")
+
+
+def explain_cuda_error(message: str) -> str:
+    """Add a short Khmer hint to well-known PyTorch GPU errors."""
+    low = (message or "").lower()
+    if "no kernel image" in low or "nokernelimage" in low or "not compatible with the current pytorch" in low:
+        return (
+            "GPU របស់បងថ្មីជាង (ឬចាស់ជាង) PyTorch ដែលបានដំឡើង។ សូមចូល Tab 'Clone សម្លេង' "
+            "ហើយចុច '🛠 ជួសជុល GPU' ដើម្បីដំឡើង PyTorch ដែលត្រូវនឹង GPU។\n\n" + message
+        )
+    return message
+
+
+class GpuProbeWorker(QThread):
+    """Runs probe_ai_gpu + query_nvidia_gpus off the UI thread."""
+
+    probed = Signal(dict, list)
+
+    def run(self) -> None:
+        gpus = query_nvidia_gpus()
+        self.probed.emit(probe_ai_gpu(), gpus)
+
+
 class VoxCpmInstallWorker(QThread):
-    """Installs PyTorch CUDA + voxcpm + soundfile into an isolated venv."""
+    """Installs PyTorch (built for this PC's GPU) + voxcpm + soundfile into an isolated venv.
+
+    repair=True keeps the environment and only swaps PyTorch for the build that
+    matches the GPU (fixes "no kernel image is available for execution on the device").
+    """
 
     log_line = Signal(str)
     finished_install = Signal(bool, str)
+
+    def __init__(self, parent=None, repair: bool = False) -> None:
+        super().__init__(parent)
+        self.repair = repair
 
     def run(self) -> None:
         try:
@@ -327,34 +519,55 @@ class VoxCpmInstallWorker(QThread):
                 if r.returncode != 0:
                     raise RuntimeError(r.stderr or r.stdout)
 
-            # Check if NVIDIA GPU exists
-            has_nvidia = False
-            try:
-                nv = subprocess.run(["nvidia-smi"], capture_output=True, timeout=5, **_subprocess_kwargs())
-                has_nvidia = nv.returncode == 0
-            except Exception:
-                pass
-
-            if has_nvidia:
-                self.log_line.emit("NVIDIA GPU detected — installing PyTorch with CUDA 12.6...")
-                torch_cmd = [
-                    str(pip_exe),
-                    "install",
-                    "torch",
-                    "torchaudio",
-                    "--index-url",
-                    "https://download.pytorch.org/whl/cu126",
-                ]
+            build = choose_torch_build(query_nvidia_gpus())
+            self.log_line.emit(build.reason)
+            pinned: list[str] = []
+            if self.repair:
+                pinned = self._installed_torch_pins(py_exe, build)
+                self.log_line.emit("Removing the PyTorch build that does not fit this GPU...")
+                self._run_streamed([str(pip_exe), "uninstall", "-y", "torch", "torchaudio"])
+            base = [str(pip_exe), "install", "--index-url", build.index_url]
+            if pinned:
+                try:
+                    # same version as before, built for this GPU, so other AI libraries keep matching
+                    self._run_streamed(base + pinned)
+                except RuntimeError:
+                    self.log_line.emit("Same version not available for this GPU build, installing the newest one...")
+                    self._run_streamed(base + build.requirements())
             else:
-                self.log_line.emit("Installing PyTorch (CPU)...")
-                torch_cmd = [str(pip_exe), "install", "torch", "torchaudio"]
-
-            self._run_streamed(torch_cmd)
+                self._run_streamed(base + build.requirements())
             self.log_line.emit("Installing voxcpm, soundfile & speech-to-text libraries...")
             self._run_streamed([str(pip_exe), "install", "voxcpm", "soundfile", "transformers", "librosa"])
-            self.finished_install.emit(True, "VoxCPM2 AI Engine installed successfully!")
+
+            probe = probe_ai_gpu(py_exe)
+            if probe.get("ok"):
+                where = f"GPU: {probe.get('gpu', 'NVIDIA')} (PyTorch {probe.get('torch', '')})"
+            elif build.tag == "cpu":
+                where = "CPU"
+            else:
+                where = f"CPU (GPU check failed: {probe.get('error') or 'CUDA not available'})"
+            done = "PyTorch repaired" if self.repair else "VoxCPM2 AI Engine installed successfully!"
+            self.finished_install.emit(True, f"{done}\n{where}")
         except Exception as exc:
             self.finished_install.emit(False, str(exc))
+
+    def _installed_torch_pins(self, py_exe: Path, build: TorchBuild) -> list[str]:
+        """['torch==X', 'torchaudio==Y'] for the installed versions, if the new build has them."""
+        try:
+            r = subprocess.run(
+                [str(py_exe), "-c", "import torch, torchaudio; print(torch.__version__, torchaudio.__version__)"],
+                capture_output=True, text=True, timeout=90, **_subprocess_kwargs(),
+            )
+            tv, av = r.stdout.split()[:2]
+        except Exception:
+            return []
+        tv, av = tv.split("+")[0], av.split("+")[0]
+        if build.below:
+            def _key(v: str) -> tuple:
+                return tuple(int(x) for x in v.split(".")[:2] if x.isdigit())
+            if _key(tv) >= _key(build.below):
+                return []
+        return [f"torch=={tv}", f"torchaudio=={av}"]
 
     def _run_streamed(self, cmd: list[str]) -> None:
         proc = subprocess.Popen(
@@ -481,7 +694,7 @@ class VoiceCloneWorker(QThread):
                 return
             if ret != 0 or last_err:
                 stderr_tail = "\n".join(tail_lines[-12:])
-                self.finished_clone.emit(False, last_err or stderr_tail or f"VoxCPM exited ({ret})")
+                self.finished_clone.emit(False, explain_cuda_error(last_err or stderr_tail or f"VoxCPM exited ({ret})"))
                 return
 
             self.finished_clone.emit(True, results)
